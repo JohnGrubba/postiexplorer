@@ -2444,10 +2444,17 @@ pub async fn op_revoke_role(
 // `std::sync::Mutex`.
 
 fn ora_err(e: oracledb::Error) -> String {
+    let message = format!("{e}");
     if let Some(code) = e.db_error_code() {
-        format!("ORA-{code:05}: {e}")
+        let prefix = format!("ORA-{code:05}");
+        // Some driver errors already include the ORA code in Display.
+        if message.starts_with(&prefix) {
+            message
+        } else {
+            format!("{prefix}: {message}")
+        }
     } else {
-        format!("{e}")
+        message
     }
 }
 
@@ -2593,20 +2600,7 @@ struct OraRows {
     rows: Vec<Vec<serde_json::Value>>,
 }
 
-fn ora_query_rows(
-    conn: &OraConnection,
-    sql: &str,
-    binds: &[&dyn ToDbValue],
-) -> Result<OraRows, String> {
-    let stmt = conn
-        .statement(sql)
-        .map_err(ora_err)?
-        .build()
-        .map_err(ora_err)?;
-    if !stmt.is_query() {
-        return Err("expected a query statement".to_string());
-    }
-    let mut cursor = stmt.query(binds).map_err(ora_err)?;
+fn ora_collect_cursor(mut cursor: oracledb::Cursor) -> Result<OraRows, String> {
     let columns: Vec<String> = cursor
         .columns()
         .iter()
@@ -2626,11 +2620,48 @@ fn ora_query_rows(
     })
 }
 
+fn ora_query_rows(
+    conn: &OraConnection,
+    sql: &str,
+    binds: &[&dyn ToDbValue],
+) -> Result<OraRows, String> {
+    let stmt = conn
+        .statement(sql)
+        .map_err(ora_err)?
+        .build()
+        .map_err(ora_err)?;
+    if !stmt.is_query() {
+        return Err("expected a query statement".to_string());
+    }
+    let cursor = stmt.query(binds).map_err(ora_err)?;
+    ora_collect_cursor(cursor)
+}
+
+/// Same as `ora_query_rows`, but bypasses the statement cache. Used for
+/// `DBMS_METADATA.GET_DDL`, whose CLOB cursor is not safe to reuse across DDL
+/// on the same session (Oracle raises ORA-01002 otherwise).
+fn ora_query_rows_excluded(
+    conn: &OraConnection,
+    sql: &str,
+    binds: &[&dyn ToDbValue],
+) -> Result<OraRows, String> {
+    let stmt = conn
+        .statement(sql)
+        .map_err(ora_err)?
+        .exclude_from_cache()
+        .build()
+        .map_err(ora_err)?;
+    if !stmt.is_query() {
+        return Err("expected a query statement".to_string());
+    }
+    let cursor = stmt.query(binds).map_err(ora_err)?;
+    ora_collect_cursor(cursor)
+}
+
 fn ora_cell_to_json(row: &oracledb::Row, idx: usize) -> serde_json::Value {
     use serde_json::{json, Value};
-    if let Ok(v) = row.get::<Option<String>>(idx) {
-        return v.map(Value::String).unwrap_or(Value::Null);
-    }
+    // Try numbers first: the driver converts NUMBER -> String too, and the
+    // catalog/privilege queries rely on numeric JSON values (`as_i64`).
     if let Ok(v) = row.get::<Option<i64>>(idx) {
         return v.map(|x| json!(x)).unwrap_or(Value::Null);
     }
@@ -2662,6 +2693,9 @@ fn ora_cell_to_json(row: &oracledb::Row, idx: usize) -> serde_json::Value {
         return v
             .map(|b| json!(format!("\\x{}", hex(&b))))
             .unwrap_or(Value::Null);
+    }
+    if let Ok(v) = row.get::<Option<String>>(idx) {
+        return v.map(Value::String).unwrap_or(Value::Null);
     }
     Value::Null
 }
@@ -2777,7 +2811,8 @@ fn ora_has_system_priv(conn: &OraConnection, priv_name: &str) -> bool {
 fn ora_object_priv_expr(priv_name: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM all_tab_privs p \
-         WHERE p.table_schema = :1 AND p.table_name = :2 AND p.privilege = '{priv_name}' \
+         WHERE p.table_schema = ctx.owner AND p.table_name = ctx.name \
+           AND p.privilege = '{priv_name}' \
            AND (p.grantee = SYS_CONTEXT('USERENV','SESSION_USER') \
                 OR p.grantee = 'PUBLIC' \
                 OR p.grantee IN (SELECT role FROM session_roles)))"
@@ -2785,11 +2820,14 @@ fn ora_object_priv_expr(priv_name: &str) -> String {
 }
 
 fn ora_object_kind(conn: &OraConnection, owner: &str, table: &str) -> Result<String, String> {
+    // Materialized views appear as both TABLE and MATERIALIZED VIEW in
+    // ALL_OBJECTS. MIN() picks MATERIALIZED VIEW (M < T < V) so an mview is
+    // never mistaken for an editable heap table.
     let result = ora_query_rows(
         conn,
-        "SELECT object_type FROM all_objects \
+        "SELECT MIN(object_type) FROM all_objects \
          WHERE owner = :1 AND object_name = :2 \
-           AND object_type IN ('TABLE','VIEW','MATERIALIZED VIEW') AND ROWNUM = 1",
+           AND object_type IN ('TABLE','VIEW','MATERIALIZED VIEW')",
         &[&owner, &table],
     )?;
     let object_type = result
@@ -2844,7 +2882,8 @@ fn ora_table_privileges(
         ora_object_priv_expr("ALTER"),
     ];
     let sql = format!(
-        "SELECT {} FROM dual",
+        "WITH ctx AS (SELECT :1 AS owner, :2 AS name FROM dual) \
+         SELECT {} FROM ctx",
         expressions
             .iter()
             .map(|e| format!("CASE WHEN {e} THEN 1 ELSE 0 END"))
@@ -2947,22 +2986,27 @@ async fn ora_list_tables(
     ora_with(conn, move |c| {
         let result = ora_query_rows(
             c,
-            "WITH objs AS ( \
+            "WITH ctx AS (SELECT :1 AS owner FROM dual), \
+             objs AS ( \
                 SELECT t.owner, t.table_name AS name, 'table' AS kind, \
-                       NVL(t.num_rows, 0) AS rows_estimate \
-                FROM all_tables t \
-                WHERE t.owner = :1 AND t.nested = 'NO' AND t.dropped = 'NO' \
+                       NVL(t.num_rows, 0) AS rows_estimate, \
+                       NVL(t.blocks, 0) * 8192 AS bytes \
+                FROM all_tables t, ctx \
+                WHERE t.owner = ctx.owner AND t.nested = 'NO' AND t.dropped = 'NO' \
                   AND t.table_name NOT LIKE 'BIN$%' \
                   AND NOT EXISTS (SELECT 1 FROM all_mviews mv \
                                    WHERE mv.owner = t.owner AND mv.mview_name = t.table_name) \
                 UNION ALL \
-                SELECT v.owner, v.view_name, 'view', 0 FROM all_views v WHERE v.owner = :1 \
+                SELECT v.owner, v.view_name, 'view', 0, NULL \
+                FROM all_views v, ctx WHERE v.owner = ctx.owner \
                 UNION ALL \
-                SELECT m.owner, m.mview_name, 'materialized_view', 0 \
-                FROM all_mviews m WHERE m.owner = :1) \
+                SELECT m.owner, m.mview_name, 'materialized_view', 0, NULL \
+                FROM all_mviews m, ctx WHERE m.owner = ctx.owner) \
              SELECT o.name, o.kind, o.rows_estimate, \
-                    (SELECT SUM(s.bytes) FROM all_segments s \
-                      WHERE s.owner = o.owner AND s.segment_name = o.name), \
+                    CASE WHEN o.owner = SYS_CONTEXT('USERENV','CURRENT_SCHEMA') \
+                         THEN NVL((SELECT SUM(s.bytes) FROM user_segments s \
+                                    WHERE s.segment_name = o.name), o.bytes) \
+                         ELSE o.bytes END, \
                     CASE WHEN o.owner = SYS_CONTEXT('USERENV','CURRENT_SCHEMA') THEN 1 \
                          WHEN EXISTS (SELECT 1 FROM session_privs sp \
                                        WHERE sp.privilege = 'SELECT ANY TABLE') THEN 1 \
@@ -2991,6 +3035,7 @@ async fn ora_list_tables(
                 size_pretty: r
                     .get(3)
                     .and_then(|v| v.as_i64())
+                    .filter(|n| *n > 0)
                     .map(pretty_bytes)
                     .unwrap_or_else(|| "—".to_string()),
                 can_select: r.get(4).and_then(|v| v.as_i64()).unwrap_or(0) != 0,
@@ -3041,7 +3086,12 @@ async fn ora_get_columns(
                 name: r.first().and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 data_type: r.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 is_nullable: r.get(2).and_then(|v| v.as_i64()).unwrap_or(0) != 0,
-                default_value: r.get(3).and_then(|v| v.as_str()).map(str::to_string),
+                default_value: r
+                    .get(3)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 is_primary: r.get(4).and_then(|v| v.as_i64()).unwrap_or(0) != 0,
             })
             .collect())
@@ -3136,9 +3186,11 @@ async fn ora_get_table_data(
             editable,
             primary_keys,
             can_select: privileges.select,
-            can_insert: privileges.insert,
-            can_update: privileges.update,
-            can_delete: privileges.delete,
+            // Views / materialized views are not row-editable even when the
+            // owner has grants on them.
+            can_insert: editable && privileges.insert,
+            can_update: editable && privileges.update,
+            can_delete: editable && privileges.delete,
         })
     })
     .await
@@ -3487,19 +3539,22 @@ async fn ora_server_info(conn: Arc<Mutex<OraConnection>>) -> Result<ServerInfo, 
             "SELECT TO_NUMBER(value) FROM v$parameter WHERE name = 'sessions'",
         )
         .unwrap_or(0);
-        let secs = ora_scalar_i64(
+        let uptime = ora_scalar_i64(
             c,
             "SELECT ROUND((SYSDATE - startup_time) * 86400) FROM v$instance",
         )
-        .unwrap_or(0);
-        Ok(ServerInfo {
-            version,
-            uptime: format!(
+        .map(|secs| {
+            format!(
                 "{}d {:02}:{:02}",
                 secs / 86400,
                 (secs % 86400) / 3600,
                 (secs % 3600) / 60
-            ),
+            )
+        })
+        .unwrap_or_else(|| "—".to_string());
+        Ok(ServerInfo {
+            version,
+            uptime,
             database,
             size_pretty: pretty_bytes(bytes),
             table_count,
@@ -3515,8 +3570,11 @@ async fn ora_get_er_model(conn: Arc<Mutex<OraConnection>>) -> Result<ErModel, St
         let table_rows = ora_query_rows(
             c,
             "SELECT t.owner, t.table_name, 'table', NVL(t.num_rows, 0), \
-                    (SELECT SUM(s.bytes) FROM all_segments s \
-                      WHERE s.owner = t.owner AND s.segment_name = t.table_name) \
+                    CASE WHEN t.owner = SYS_CONTEXT('USERENV','CURRENT_SCHEMA') \
+                         THEN NVL((SELECT SUM(s.bytes) FROM user_segments s \
+                                    WHERE s.segment_name = t.table_name), \
+                                  NVL(t.blocks, 0) * 8192) \
+                         ELSE NVL(t.blocks, 0) * 8192 END \
              FROM all_tables t \
              WHERE t.nested = 'NO' AND t.dropped = 'NO' AND t.table_name NOT LIKE 'BIN$%' \
                AND NOT EXISTS (SELECT 1 FROM all_mviews mv \
@@ -3571,7 +3629,12 @@ async fn ora_get_er_model(conn: Arc<Mutex<OraConnection>>) -> Result<ErModel, St
                 name: r.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 data_type: r.get(3).and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 is_nullable: r.get(4).and_then(|v| v.as_i64()).unwrap_or(0) != 0,
-                default_value: r.get(5).and_then(|v| v.as_str()).map(str::to_string),
+                default_value: r
+                    .get(5)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 is_primary: r.get(6).and_then(|v| v.as_i64()).unwrap_or(0) != 0,
             };
             columns_by_table
@@ -3593,6 +3656,7 @@ async fn ora_get_er_model(conn: Arc<Mutex<OraConnection>>) -> Result<ErModel, St
             let size_pretty = r
                 .get(4)
                 .and_then(|v| v.as_i64())
+                .filter(|n| *n > 0)
                 .map(pretty_bytes)
                 .unwrap_or_else(|| "—".to_string());
             let columns = columns_by_table
@@ -3701,7 +3765,10 @@ fn ora_column_sql(col: &NewColumnDef, inline_pk: bool) -> Result<String, String>
     if col.name.trim().is_empty() {
         return Err("column name is required".to_string());
     }
-    let qc = ora_quote_ident(col.name.trim())?;
+    // Oracle folds unquoted names to uppercase; do the same for new columns so
+    // app-created tables look like normal Oracle objects.
+    let name = col.name.trim().to_uppercase();
+    let qc = ora_quote_ident(&name)?;
     let data_type = validate_column_type(&col.data_type)?;
     let mut sql = format!("{qc} {data_type}");
     if let Some(default) = col.default_value.as_deref() {
@@ -3725,9 +3792,10 @@ async fn ora_create_table(
     table: String,
     columns: Vec<NewColumnDef>,
 ) -> Result<u64, String> {
-    ora_validate_table_name(&table)?;
+    let table_name = table.trim().to_uppercase();
+    ora_validate_table_name(&table_name)?;
     let qs = ora_quote_ident(&schema)?;
-    let qt = ora_quote_ident(table.trim())?;
+    let qt = ora_quote_ident(&table_name)?;
     if columns.is_empty() {
         return Err("at least one column is required".to_string());
     }
@@ -3747,7 +3815,7 @@ async fn ora_create_table(
     let pk_cols: Vec<String> = columns
         .iter()
         .filter(|c| c.is_primary)
-        .map(|c| ora_quote_ident(c.name.trim()))
+        .map(|c| ora_quote_ident(&c.name.trim().to_uppercase()))
         .collect::<Result<Vec<_>, _>>()?;
     let inline_pk = pk_cols.len() == 1;
     let mut defs = Vec::with_capacity(columns.len() + 1);
@@ -3755,7 +3823,7 @@ async fn ora_create_table(
         defs.push(ora_column_sql(column, inline_pk)?);
     }
     if pk_cols.len() > 1 {
-        let constraint = ora_quote_ident(&format!("{}_pk", table.trim().to_lowercase()))?;
+        let constraint = ora_quote_ident(&format!("{table_name}_PK"))?;
         defs.push(format!(
             "CONSTRAINT {constraint} PRIMARY KEY ({})",
             pk_cols.join(", ")
@@ -3815,7 +3883,7 @@ async fn ora_rename_column(
     let qs = ora_quote_ident(&schema)?;
     let qt = ora_quote_ident(&table)?;
     let qo = ora_quote_ident(&old_name)?;
-    let qn = ora_quote_ident(new_name.trim())?;
+    let qn = ora_quote_ident(&new_name.trim().to_uppercase())?;
     let sql = format!("ALTER TABLE {qs}.{qt} RENAME COLUMN {qo} TO {qn}");
     ora_with(conn, move |c| ora_execute_sync(c, &sql, &[])).await
 }
@@ -3884,7 +3952,7 @@ async fn ora_get_table_ddl(
             "materialized_view" => "MATERIALIZED_VIEW",
             _ => "TABLE",
         };
-        let result = ora_query_rows(
+        let result = ora_query_rows_excluded(
             c,
             "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM dual",
             &[&object_type, &table, &schema],

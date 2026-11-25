@@ -33,7 +33,7 @@ docker compose up -d   # postgres:16 on 5432, password `postgres`
 npm run test:db        # = build + cargo test --test live_db; needs the compose DB
 ```
 
-Live-DB suite is `src-tauri/tests/live_db.rs` (connect, picker flow, error SQLSTATEs, browse, ctid CRUD, privileges, DDL). Env overrides: `PG_HOST PG_PORT PG_USER PG_PASSWORD PG_DB` (defaults `localhost 5432 postgres postgres demo_db`). Oracle unit tests live in `db.rs` (`cargo test --lib`); there is intentionally no Oracle container/live suite — verify Oracle paths against a real database when available.
+Live-DB suite is `src-tauri/tests/live_db.rs` (connect, picker flow, error SQLSTATEs, browse, ctid CRUD, privileges, DDL). Env overrides: `PG_HOST PG_PORT PG_USER PG_PASSWORD PG_DB` (defaults `localhost 5432 postgres postgres demo_db`). Oracle unit tests live in `db.rs` (`cargo test --lib`); there is intentionally no Oracle container/live suite in CI. Oracle paths were verified against a live `gvenzl/oracle-free` 26ai container (see the Oracle notes in README) — re-verify when touching `ALL_*`/`USER_*` catalog queries.
 `docker-compose.yml` mounts `./seed.sql` to `/docker-entrypoint-initdb.d/` — applied only on first start (volume `pgdata` persists). Reseed with `docker compose down -v && docker compose up -d`. Seed creates `demo_db` with `public.users/orders/products`, view `public.order_summary`, plus `auth.sessions` and `billing.invoices`; tests assert these names.
 
 ## Gotchas

@@ -189,8 +189,11 @@ beta release; Rust 1.89+). In **Connections → +**, switch **Engine** to
 required (`OFFSET … FETCH NEXT` and identity/default DDL are used). Oracle
 connections expose Explorer / Data / Structure / ER / Query / Server; the
 Roles tab and SQL dump/restore are PostgreSQL-only in this build. Oracle
-catalog/ROWID paths are unit-tested but should be exercised against your real
-Oracle instance (there is no Oracle container in this repo by design).
+catalog/ROWID paths are covered by unit tests and were verified against a live
+Oracle Database 26ai Free instance (users, views, materialized views, LOBs,
+paging/sorting, ROWID CRUD, CSV import, DDL, PL/SQL batches). There is no
+Oracle container in this repo by design, so re-run against your target Oracle
+version when upgrading.
 
 ## Project layout
 
