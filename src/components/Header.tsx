@@ -1,5 +1,5 @@
 import { PlugZap, Unplug } from "lucide-react";
-import type { ConnectionProfile } from "../types";
+import type { ConnectionProfile, DbEngine } from "../types";
 import { isTauri } from "../lib/api";
 import logoUrl from "../assets/logo.svg";
 
@@ -9,12 +9,14 @@ interface Props {
   connected: boolean;
   currentDb: string | null;
   busy: boolean;
+  engine: DbEngine;
   onSelect: (id: string) => void;
   onConnect: () => void;
   onDisconnect: () => void;
 }
 
-export default function Header({ profiles, activeId, connected, currentDb, busy, onSelect, onConnect, onDisconnect }: Props) {
+export default function Header({ profiles, activeId, connected, currentDb, busy, engine, onSelect, onConnect, onDisconnect }: Props) {
+  const studio = engine === "oracle" ? "Oracle Studio" : "PostgreSQL Studio";
   return (
     <header className="flex h-14 shrink-0 items-center gap-3 border-b border-edge bg-panel/80 px-4 backdrop-blur">
       <div className="flex items-center gap-2.5">
@@ -24,7 +26,7 @@ export default function Header({ profiles, activeId, connected, currentDb, busy,
             Posti<span className="bg-gradient-to-r from-neon to-violet2 bg-clip-text text-transparent">Explorer</span>
           </div>
           <div className="text-[11px] text-slate-400">
-            PostgreSQL Studio · v{__APP_VERSION__} {isTauri() ? "· desktop · live backend" : "· web preview · mock data"}
+            {studio} · v{__APP_VERSION__} {isTauri() ? "· desktop · live backend" : "· web preview · mock data"}
           </div>
         </div>
       </div>

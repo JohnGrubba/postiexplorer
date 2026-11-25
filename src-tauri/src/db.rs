@@ -1,25 +1,66 @@
-//! Database layer — all PostgreSQL access lives here.
+//! Database layer — all PostgreSQL and Oracle access lives here.
 //!
-//! Design: `DbState` holds live `tokio_postgres::Client`s keyed by connection id.
-//! Every Tauri command in `main.rs` is a thin wrapper around these helpers,
-//! so future features (functions, triggers, extensions, roles, EXPLAIN, …)
-//! only need a new function here + a new `#[tauri::command]`.
+//! Design: `DbState` holds live connections keyed by connection id. Each slot
+//! is a `DbConnection` (PostgreSQL `tokio_postgres::Client` or Oracle
+//! `oracledb::Connection`). Every Tauri command in `main.rs` is a thin wrapper
+//! around these helpers; each `op_*` function dispatches on the connection
+//! type and has a PostgreSQL and an Oracle implementation.
 //!
-//! NOTE on TLS: v0.1 connects with `NoTls` for maximum portability of the
-//! single-binary build (no OpenSSL bundling). `sslmode` is accepted and
+//! NOTE on PostgreSQL TLS: v0.1 connects with `NoTls` for maximum portability
+//! of the single-binary build (no OpenSSL bundling). `sslmode` is accepted and
 //! validated; wiring `postgres-native-tls` / `postgres-openssl` later is a
 //! ~15-line change inside `connect_client()` (search for TLS TODO).
+//!
+//! NOTE on Oracle: `oracledb` is a pure-Rust driver, so PostgreSQL and Oracle
+//! both work in the portable single binary without Oracle Instant Client.
+//! Oracle's API is blocking, so Oracle calls run on `spawn_blocking` threads.
 
-use std::{collections::HashMap, sync::Arc, sync::Mutex, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use oracledb::{
+    Connection as OraConnection, OracleIntervalDS, OracleIntervalYM, OracleNumber, OracleTimestamp,
+    ToDbValue,
+};
 use tokio_postgres::{Client, NoTls, Row};
 use uuid::Uuid;
 
 use crate::models::*;
 
+pub enum DbConnection {
+    Postgres(Arc<tokio::sync::Mutex<Client>>),
+    Oracle(Arc<Mutex<OraConnection>>),
+}
+
+impl Clone for DbConnection {
+    fn clone(&self) -> Self {
+        match self {
+            DbConnection::Postgres(c) => DbConnection::Postgres(Arc::clone(c)),
+            DbConnection::Oracle(c) => DbConnection::Oracle(Arc::clone(c)),
+        }
+    }
+}
+
 pub struct DbState {
-    pub connections: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Client>>>>,
+    pub connections: Mutex<HashMap<String, DbConnection>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    Postgres,
+    Oracle,
+}
+
+fn profile_engine(p: &ConnectionProfile) -> Engine {
+    if p.engine.trim().eq_ignore_ascii_case("oracle") {
+        Engine::Oracle
+    } else {
+        Engine::Postgres
+    }
 }
 
 impl Default for DbState {
@@ -236,6 +277,9 @@ fn rows_to_json(rows: &[Row]) -> (Vec<String>, Vec<String>, Vec<Vec<serde_json::
 // ── public operations ────────────────────────────────────────────
 
 pub async fn test_connection(profile: ConnectionProfile) -> TestConnectionResult {
+    if profile_engine(&profile) == Engine::Oracle {
+        return test_connection_oracle(profile).await;
+    }
     let t0 = Instant::now();
     match connect_client(&profile).await {
         Ok(client) => match client.query_one("SELECT version()", &[]).await {
@@ -268,14 +312,28 @@ pub async fn open_connection(
     state: &DbState,
     profile: ConnectionProfile,
 ) -> Result<String, String> {
-    let client = connect_client(&profile).await?;
-    client.query_one("SELECT 1", &[]).await.map_err(pg_err)?;
     let id = Uuid::new_v4().to_string();
-    state
-        .connections
-        .lock()
-        .unwrap()
-        .insert(id.clone(), Arc::new(tokio::sync::Mutex::new(client)));
+    match profile_engine(&profile) {
+        Engine::Postgres => {
+            let client = connect_client(&profile).await?;
+            client.query_one("SELECT 1", &[]).await.map_err(pg_err)?;
+            state.connections.lock().unwrap().insert(
+                id.clone(),
+                DbConnection::Postgres(Arc::new(tokio::sync::Mutex::new(client))),
+            );
+        }
+        Engine::Oracle => {
+            let p = profile.clone();
+            let conn = tokio::task::spawn_blocking(move || ora_connect(&p))
+                .await
+                .map_err(|e| format!("Oracle connection worker failed: {e}"))??;
+            state
+                .connections
+                .lock()
+                .unwrap()
+                .insert(id.clone(), DbConnection::Oracle(Arc::new(Mutex::new(conn))));
+        }
+    }
     Ok(id)
 }
 
@@ -283,10 +341,7 @@ pub fn close_connection(state: &DbState, connection_id: &str) {
     state.connections.lock().unwrap().remove(connection_id);
 }
 
-fn client_for(
-    state: &DbState,
-    connection_id: &str,
-) -> Result<Arc<tokio::sync::Mutex<Client>>, String> {
+fn conn_for(state: &DbState, connection_id: &str) -> Result<DbConnection, String> {
     state
         .connections
         .lock()
@@ -296,10 +351,25 @@ fn client_for(
         .ok_or_else(|| "not connected (stale connection id)".to_string())
 }
 
+fn client_for(
+    state: &DbState,
+    connection_id: &str,
+) -> Result<Arc<tokio::sync::Mutex<Client>>, String> {
+    match conn_for(state, connection_id)? {
+        DbConnection::Postgres(c) => Ok(c),
+        DbConnection::Oracle(_) => {
+            Err("internal error: PostgreSQL operation on an Oracle connection".to_string())
+        }
+    }
+}
+
 pub async fn op_list_databases(
     state: &DbState,
     connection_id: &str,
 ) -> Result<Vec<DatabaseEntry>, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        return ora_list_databases(conn).await;
+    }
     let handle = client_for(state, connection_id)?;
     let client = handle.lock().await;
     let rows = client
@@ -328,6 +398,9 @@ pub async fn op_list_schemas(
     state: &DbState,
     connection_id: &str,
 ) -> Result<Vec<SchemaEntry>, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        return ora_list_schemas(conn).await;
+    }
     let handle = client_for(state, connection_id)?;
     let client = handle.lock().await;
     let rows = client
@@ -358,6 +431,10 @@ pub async fn op_list_tables(
     connection_id: &str,
     schema: &str,
 ) -> Result<Vec<TableEntry>, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        return ora_list_tables(conn, schema).await;
+    }
     let handle = client_for(state, connection_id)?;
     let client = handle.lock().await;
     let rows = client
@@ -399,6 +476,11 @@ pub async fn op_get_columns(
     schema: &str,
     table: &str,
 ) -> Result<Vec<ColumnEntry>, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        return ora_get_columns(conn, schema, table).await;
+    }
     let handle = client_for(state, connection_id)?;
     let client = handle.lock().await;
     let rows = client
@@ -494,6 +576,11 @@ pub async fn op_get_table_data(
     order_by: Option<String>,
     order_dir: Option<String>,
 ) -> Result<TableDataResult, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        return ora_get_table_data(conn, schema, table, limit, offset, order_by, order_dir).await;
+    }
     let qs = quote_ident(schema)?;
     let qt = quote_ident(table)?;
     let limit = limit.clamp(1, 1000);
@@ -667,6 +754,11 @@ pub async fn op_insert_row(
     table: &str,
     values: std::collections::HashMap<String, serde_json::Value>,
 ) -> Result<u64, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        return ora_insert_row(conn, schema, table, values).await;
+    }
     let qs = quote_ident(schema)?;
     let qt = quote_ident(table)?;
     if values.is_empty() {
@@ -712,6 +804,11 @@ pub async fn op_update_row(
     patch: std::collections::HashMap<String, serde_json::Value>,
     defaults: Vec<String>,
 ) -> Result<u64, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        return ora_update_row(conn, schema, table, ctid, patch, defaults).await;
+    }
     if patch.is_empty() && defaults.is_empty() {
         return Err("no changes provided".to_string());
     }
@@ -755,6 +852,11 @@ pub async fn op_delete_rows(
     table: &str,
     ctids: Vec<String>,
 ) -> Result<u64, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        return ora_delete_rows(conn, schema, table, ctids).await;
+    }
     if ctids.is_empty() {
         return Err("no rows selected".to_string());
     }
@@ -786,6 +888,10 @@ pub async fn op_execute_sql(
     connection_id: &str,
     sql: &str,
 ) -> Result<QueryResult, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let sql = sql.to_string();
+        return ora_execute_sql(conn, sql).await;
+    }
     let sql = sql.trim();
     if sql.is_empty() {
         return Err("empty query".to_string());
@@ -1075,6 +1181,10 @@ pub async fn op_execute_sql_batch(
     connection_id: &str,
     sql: &str,
 ) -> Result<BatchQueryResult, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let sql = sql.to_string();
+        return ora_execute_sql_batch(conn, sql).await;
+    }
     if sql.trim().is_empty() {
         return Err("empty query".to_string());
     }
@@ -1119,6 +1229,11 @@ pub async fn op_import_rows(
     columns: Vec<String>,
     rows: Vec<Vec<serde_json::Value>>,
 ) -> Result<u64, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        return ora_import_rows(conn, schema, table, columns, rows).await;
+    }
     if columns.is_empty() {
         return Err("no columns provided".to_string());
     }
@@ -1179,6 +1294,9 @@ pub async fn op_import_rows(
 }
 
 pub async fn op_server_info(state: &DbState, connection_id: &str) -> Result<ServerInfo, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        return ora_server_info(conn).await;
+    }
     let handle = client_for(state, connection_id)?;
     let client = handle.lock().await;
     let version: String = client
@@ -1242,6 +1360,9 @@ pub async fn op_server_info(state: &DbState, connection_id: &str) -> Result<Serv
 // without N+1 queries.
 
 pub async fn op_get_er_model(state: &DbState, connection_id: &str) -> Result<ErModel, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        return ora_get_er_model(conn).await;
+    }
     let handle = client_for(state, connection_id)?;
     let client = handle.lock().await;
 
@@ -1384,6 +1505,11 @@ pub async fn op_get_table_privileges(
     schema: &str,
     table: &str,
 ) -> Result<TablePrivileges, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        return ora_get_table_privileges(conn, schema, table).await;
+    }
     if schema.is_empty() || table.is_empty() {
         return Err("schema and table are required".to_string());
     }
@@ -1459,6 +1585,10 @@ pub async fn op_get_schema_privileges(
     connection_id: &str,
     schema: &str,
 ) -> Result<SchemaPrivileges, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        return ora_get_schema_privileges(conn, schema).await;
+    }
     if schema.is_empty() {
         return Err("schema is required".to_string());
     }
@@ -1587,6 +1717,11 @@ pub async fn op_create_table(
     table: &str,
     columns: Vec<NewColumnDef>,
 ) -> Result<u64, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        return ora_create_table(conn, schema, table, columns).await;
+    }
     validate_table_name(table)?;
     let qs = quote_ident(schema)?;
     let qt = quote_ident(table.trim())?;
@@ -1636,6 +1771,11 @@ pub async fn op_drop_table(
     schema: &str,
     table: &str,
 ) -> Result<u64, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        return ora_drop_table(conn, schema, table).await;
+    }
     let qs = quote_ident(schema)?;
     let qt = quote_ident(table)?;
     let sql = format!("DROP TABLE {qs}.{qt}");
@@ -1655,6 +1795,11 @@ pub async fn op_add_column(
     table: &str,
     column: NewColumnDef,
 ) -> Result<u64, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        return ora_add_column(conn, schema, table, column).await;
+    }
     let qs = quote_ident(schema)?;
     let qt = quote_ident(table)?;
     let def = column_sql(&column, column.is_primary)?;
@@ -1675,6 +1820,12 @@ pub async fn op_drop_column(
     table: &str,
     column: &str,
 ) -> Result<u64, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        let column = column.to_string();
+        return ora_drop_column(conn, schema, table, column).await;
+    }
     let qs = quote_ident(schema)?;
     let qt = quote_ident(table)?;
     let qc = quote_ident(column)?;
@@ -1696,6 +1847,13 @@ pub async fn op_rename_column(
     old_name: &str,
     new_name: &str,
 ) -> Result<u64, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        let old_name = old_name.to_string();
+        let new_name = new_name.to_string();
+        return ora_rename_column(conn, schema, table, old_name, new_name).await;
+    }
     if new_name.trim().is_empty() {
         return Err("new column name is required".to_string());
     }
@@ -1721,6 +1879,13 @@ pub async fn op_alter_column_type(
     column: &str,
     new_type: &str,
 ) -> Result<u64, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        let column = column.to_string();
+        let new_type = new_type.to_string();
+        return ora_alter_column_type(conn, schema, table, column, new_type).await;
+    }
     let qs = quote_ident(schema)?;
     let qt = quote_ident(table)?;
     let qc = quote_ident(column)?;
@@ -1743,6 +1908,12 @@ pub async fn op_set_column_nullable(
     column: &str,
     nullable: bool,
 ) -> Result<u64, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        let column = column.to_string();
+        return ora_set_column_nullable(conn, schema, table, column, nullable).await;
+    }
     let qs = quote_ident(schema)?;
     let qt = quote_ident(table)?;
     let qc = quote_ident(column)?;
@@ -1769,6 +1940,12 @@ pub async fn op_set_column_default(
     column: &str,
     default_value: Option<String>,
 ) -> Result<u64, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        let column = column.to_string();
+        return ora_set_column_default(conn, schema, table, column, default_value).await;
+    }
     let qs = quote_ident(schema)?;
     let qt = quote_ident(table)?;
     let qc = quote_ident(column)?;
@@ -1806,6 +1983,11 @@ pub async fn op_get_table_ddl(
     schema: &str,
     table: &str,
 ) -> Result<TableDdl, String> {
+    if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
+        let schema = schema.to_string();
+        let table = table.to_string();
+        return ora_get_table_ddl(conn, schema, table).await;
+    }
     let qs = quote_ident(schema)?;
     let qt = quote_ident(table)?;
     let handle = client_for(state, connection_id)?;
@@ -1967,6 +2149,16 @@ pub async fn op_get_table_ddl(
 // `rolcanlogin`. All writes require superuser / CREATEROLE server-side;
 // errors surface with SQLSTATE detail via `pg_err`.
 
+fn reject_oracle_roles(state: &DbState, connection_id: &str) -> Result<(), String> {
+    if matches!(conn_for(state, connection_id)?, DbConnection::Oracle(_)) {
+        return Err(
+            "role management is PostgreSQL-only for now (Oracle users/roles are not exposed yet)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn validate_role_name(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -2046,6 +2238,7 @@ fn role_options_sql(opts: &RoleOptions, is_alter: bool) -> Result<String, String
 }
 
 pub async fn op_list_roles(state: &DbState, connection_id: &str) -> Result<RoleListResult, String> {
+    reject_oracle_roles(state, connection_id)?;
     let handle = client_for(state, connection_id)?;
     let client = handle.lock().await;
     let (current_user, is_superuser) = fetch_whoami(&client).await?;
@@ -2088,6 +2281,7 @@ pub async fn op_create_role(
     name: &str,
     options: RoleOptions,
 ) -> Result<u64, String> {
+    reject_oracle_roles(state, connection_id)?;
     let clean = validate_role_name(name)?;
     let qn = quote_ident(&clean)?;
     let attrs = role_options_sql(&options, false)?;
@@ -2107,6 +2301,7 @@ pub async fn op_alter_role(
     name: &str,
     options: RoleOptions,
 ) -> Result<u64, String> {
+    reject_oracle_roles(state, connection_id)?;
     let clean = validate_role_name(name)?;
     let qn = quote_ident(&clean)?;
     let attrs = role_options_sql(&options, true)?;
@@ -2121,6 +2316,7 @@ pub async fn op_alter_role(
 }
 
 pub async fn op_drop_role(state: &DbState, connection_id: &str, name: &str) -> Result<u64, String> {
+    reject_oracle_roles(state, connection_id)?;
     let clean = validate_role_name(name)?;
     let handle = client_for(state, connection_id)?;
     let client = handle.lock().await;
@@ -2144,6 +2340,7 @@ pub async fn op_get_role_memberships(
     connection_id: &str,
     name: &str,
 ) -> Result<RoleMemberships, String> {
+    reject_oracle_roles(state, connection_id)?;
     let clean = validate_role_name(name)?;
     let handle = client_for(state, connection_id)?;
     let client = handle.lock().await;
@@ -2192,6 +2389,7 @@ pub async fn op_grant_role(
     member: &str,
     target: &str,
 ) -> Result<u64, String> {
+    reject_oracle_roles(state, connection_id)?;
     let clean_member = validate_role_name(member)?;
     let clean_target = validate_role_name(target)?;
     let sql = format!(
@@ -2214,6 +2412,7 @@ pub async fn op_revoke_role(
     member: &str,
     target: &str,
 ) -> Result<u64, String> {
+    reject_oracle_roles(state, connection_id)?;
     let clean_member = validate_role_name(member)?;
     let clean_target = validate_role_name(target)?;
     let sql = format!(
@@ -2228,4 +2427,1895 @@ pub async fn op_revoke_role(
         .await
         .map_err(pg_err)
         .map(|n| n as u64)
+}
+
+// ══════════════════════════════════════════════════════════════════
+// Oracle backend (pure-Rust `oracledb` driver)
+// ══════════════════════════════════════════════════════════════════
+//
+// Oracle's catalog is entirely different from PostgreSQL's. The helpers
+// below use ALL_* / USER_* / SESSION_* dictionary views and bind every
+// user-supplied value. Oracle row edits are addressed by ROWID (the local
+// equivalent of PostgreSQL's ctid). The frontend keeps the `ctid` field
+// name on the wire; for Oracle it holds a ROWID string.
+//
+// `oracledb` is a blocking API, so every operation runs on a blocking
+// worker thread via `spawn_blocking`, sharing one connection behind a
+// `std::sync::Mutex`.
+
+fn ora_err(e: oracledb::Error) -> String {
+    if let Some(code) = e.db_error_code() {
+        format!("ORA-{code:05}: {e}")
+    } else {
+        format!("{e}")
+    }
+}
+
+fn ora_context(p: &ConnectionProfile) -> String {
+    format!("{}:{}/{} as {}", p.host, p.port, p.database, p.user)
+}
+
+fn ora_connect_string(p: &ConnectionProfile) -> Result<String, String> {
+    let service = p.database.trim();
+    if service.is_empty() {
+        return Err(
+            "Oracle service name is required — set Database to the service name (for example ORCLPDB1), or paste a full connect descriptor"
+                .to_string(),
+        );
+    }
+    // Full descriptors / easy-connect strings are passed through unchanged.
+    if service.starts_with('(') || service.starts_with("//") {
+        Ok(service.to_string())
+    } else {
+        Ok(format!("{}:{}/{}", p.host.trim(), p.port, service))
+    }
+}
+
+fn ora_connect(p: &ConnectionProfile) -> Result<OraConnection, String> {
+    let connect_string = ora_connect_string(p)?;
+    let config = oracledb::Config::default()
+        .set_credentials(&p.user, &p.password)
+        .set_connect_string(&connect_string)
+        .map_err(ora_err)?
+        .set_transport_connect_timeout(Some(Duration::from_secs(8)));
+    let conn = oracledb::connect(config)
+        .map_err(|e| format!("connect to {} failed: {}", ora_context(p), ora_err(e)))?;
+    // String binds for DATE/TIMESTAMP columns rely on these session formats.
+    // Best-effort: a restricted user may not be allowed to alter them.
+    for sql in [
+        "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS'",
+        "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6'",
+        "ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM'",
+    ] {
+        let _ = conn.execute(sql, &[]);
+    }
+    Ok(conn)
+}
+
+async fn test_connection_oracle(profile: ConnectionProfile) -> TestConnectionResult {
+    let t0 = Instant::now();
+    let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let conn = ora_connect(&profile)?;
+        Ok(ora_server_version(&conn).unwrap_or_else(|| "Oracle Database".to_string()))
+    })
+    .await;
+    let latency_ms = t0.elapsed().as_millis() as u64;
+    match result {
+        Ok(Ok(version)) => TestConnectionResult {
+            ok: true,
+            latency_ms,
+            version: Some(version),
+            error: None,
+        },
+        Ok(Err(e)) => TestConnectionResult {
+            ok: false,
+            latency_ms,
+            version: None,
+            error: Some(e),
+        },
+        Err(e) => TestConnectionResult {
+            ok: false,
+            latency_ms,
+            version: None,
+            error: Some(format!("Oracle connection worker failed: {e}")),
+        },
+    }
+}
+
+async fn ora_with<T, F>(conn: Arc<Mutex<OraConnection>>, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&OraConnection) -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let guard = conn
+            .lock()
+            .map_err(|_| "Oracle connection lock poisoned".to_string())?;
+        f(&guard)
+    })
+    .await
+    .map_err(|e| format!("Oracle worker failed: {e}"))?
+}
+
+fn ora_quote_ident(s: &str) -> Result<String, String> {
+    if s.is_empty() {
+        return Err("identifier is required".to_string());
+    }
+    if s.contains('\0') {
+        return Err("identifier contains an invalid (NUL) character".to_string());
+    }
+    if s.contains('"') {
+        return Err(format!("unsafe Oracle identifier: {s}"));
+    }
+    Ok(format!("\"{s}\""))
+}
+
+fn ora_validate_table_name(t: &str) -> Result<(), String> {
+    let trimmed = t.trim();
+    if trimmed.is_empty() {
+        return Err("table name is required".to_string());
+    }
+    if trimmed.len() > 128 {
+        return Err("table name too long (max 128 chars for Oracle)".to_string());
+    }
+    ora_quote_ident(trimmed).map(|_| ())
+}
+
+fn ora_first_keyword(sql: &str) -> String {
+    sql.trim_start_matches(|c: char| c.is_whitespace() || c == ';')
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase()
+}
+
+fn pretty_bytes(n: i64) -> String {
+    if n <= 0 {
+        return "0 B".to_string();
+    }
+    const UNITS: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
+    let mut value = n as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+struct OraRows {
+    columns: Vec<String>,
+    types: Vec<String>,
+    rows: Vec<Vec<serde_json::Value>>,
+}
+
+fn ora_query_rows(
+    conn: &OraConnection,
+    sql: &str,
+    binds: &[&dyn ToDbValue],
+) -> Result<OraRows, String> {
+    let stmt = conn
+        .statement(sql)
+        .map_err(ora_err)?
+        .build()
+        .map_err(ora_err)?;
+    if !stmt.is_query() {
+        return Err("expected a query statement".to_string());
+    }
+    let mut cursor = stmt.query(binds).map_err(ora_err)?;
+    let columns: Vec<String> = cursor
+        .columns()
+        .iter()
+        .map(|c| c.name().to_string())
+        .collect();
+    let types: Vec<String> = cursor.columns().iter().map(|c| c.data_type()).collect();
+    let mut rows = Vec::new();
+    while let Some(item) = cursor.next() {
+        let row = item.map_err(ora_err)?;
+        let n = row.columns().len();
+        rows.push((0..n).map(|i| ora_cell_to_json(&row, i)).collect());
+    }
+    Ok(OraRows {
+        columns,
+        types,
+        rows,
+    })
+}
+
+fn ora_cell_to_json(row: &oracledb::Row, idx: usize) -> serde_json::Value {
+    use serde_json::{json, Value};
+    if let Ok(v) = row.get::<Option<String>>(idx) {
+        return v.map(Value::String).unwrap_or(Value::Null);
+    }
+    if let Ok(v) = row.get::<Option<i64>>(idx) {
+        return v.map(|x| json!(x)).unwrap_or(Value::Null);
+    }
+    if let Ok(v) = row.get::<Option<f64>>(idx) {
+        return v.map(|x| json!(x)).unwrap_or(Value::Null);
+    }
+    if let Ok(v) = row.get::<Option<bool>>(idx) {
+        return v.map(Value::Bool).unwrap_or(Value::Null);
+    }
+    if let Ok(v) = row.get::<Option<OracleTimestamp>>(idx) {
+        return v
+            .map(|x| Value::String(x.to_string()))
+            .unwrap_or(Value::Null);
+    }
+    if let Ok(v) = row.get::<Option<OracleIntervalDS>>(idx) {
+        return v
+            .map(|x| Value::String(x.to_string()))
+            .unwrap_or(Value::Null);
+    }
+    if let Ok(v) = row.get::<Option<OracleIntervalYM>>(idx) {
+        return v
+            .map(|x| Value::String(x.to_string()))
+            .unwrap_or(Value::Null);
+    }
+    if let Ok(v) = row.get::<Option<oracledb::JsonValue>>(idx) {
+        return v.map(ora_json_to_value).unwrap_or(Value::Null);
+    }
+    if let Ok(v) = row.get::<Option<Vec<u8>>>(idx) {
+        return v
+            .map(|b| json!(format!("\\x{}", hex(&b))))
+            .unwrap_or(Value::Null);
+    }
+    Value::Null
+}
+
+fn ora_json_to_value(v: oracledb::JsonValue) -> serde_json::Value {
+    use oracledb::JsonValue as J;
+    use serde_json::Value;
+    match v {
+        J::Null => Value::Null,
+        J::Boolean(b) => Value::Bool(b),
+        J::String(s) => Value::String(s),
+        J::Number(n) => {
+            serde_json::from_str(&n.to_string()).unwrap_or_else(|_| Value::String(n.to_string()))
+        }
+        J::BinaryDouble(f) => Value::from(f),
+        J::BinaryFloat(f) => Value::from(f),
+        J::Timestamp(t) => Value::String(t.to_string()),
+        J::IntervalDS(x) => Value::String(x.to_string()),
+        J::IntervalYM(x) => Value::String(x.to_string()),
+        J::JsonArray(a) => Value::Array(a.into_iter().map(ora_json_to_value).collect()),
+        J::JsonObject(m) => Value::Object(
+            m.into_iter()
+                .map(|(k, v)| (k, ora_json_to_value(v)))
+                .collect(),
+        ),
+        J::Raw(b) => Value::String(format!("\\x{}", hex(&b))),
+        _ => Value::Null,
+    }
+}
+
+fn ora_bind_value(v: &serde_json::Value) -> Box<dyn ToDbValue> {
+    use serde_json::Value;
+    match v {
+        Value::Null => Box::new(Option::<String>::None),
+        Value::Bool(b) => Box::new(if *b { 1i64 } else { 0i64 }),
+        Value::Number(n) => {
+            let text = n.to_string();
+            match text.parse::<OracleNumber>() {
+                Ok(num) => Box::new(num),
+                Err(_) => Box::new(text),
+            }
+        }
+        Value::String(s) => Box::new(s.clone()),
+        Value::Array(_) | Value::Object(_) => Box::new(v.to_string()),
+    }
+}
+
+fn ora_scalar_string(conn: &OraConnection, sql: &str) -> Option<String> {
+    conn.query_row(sql, &[])
+        .ok()
+        .and_then(|r| r.get::<Option<String>>(0).ok().flatten())
+}
+
+fn ora_scalar_i64(conn: &OraConnection, sql: &str) -> Option<i64> {
+    conn.query_row(sql, &[])
+        .ok()
+        .and_then(|r| r.get::<Option<i64>>(0).ok().flatten())
+}
+
+fn ora_server_version(conn: &OraConnection) -> Option<String> {
+    ora_scalar_string(
+        conn,
+        "SELECT version FROM product_component_version \
+         WHERE product LIKE 'Oracle Database%' AND ROWNUM = 1",
+    )
+    .map(|v| format!("Oracle Database {v}"))
+    .or_else(|| ora_scalar_string(conn, "SELECT banner FROM v$version WHERE ROWNUM = 1"))
+}
+
+fn ora_whoami(conn: &OraConnection) -> Result<(String, String, bool), String> {
+    let result = ora_query_rows(
+        conn,
+        "SELECT SYS_CONTEXT('USERENV','SESSION_USER'), \
+                SYS_CONTEXT('USERENV','CURRENT_SCHEMA'), \
+                SYS_CONTEXT('USERENV','ISDBA') FROM dual",
+        &[],
+    )?;
+    let row = result
+        .rows
+        .first()
+        .ok_or_else(|| "could not read Oracle session context".to_string())?;
+    let user = row
+        .get(0)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let schema = row
+        .get(1)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let isdba = row
+        .get(2)
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("TRUE"))
+        .unwrap_or(false);
+    Ok((user, schema, isdba))
+}
+
+fn ora_has_system_priv(conn: &OraConnection, priv_name: &str) -> bool {
+    ora_query_rows(
+        conn,
+        "SELECT COUNT(*) FROM session_privs WHERE privilege = :1",
+        &[&priv_name],
+    )
+    .ok()
+    .and_then(|r| r.rows.first().and_then(|row| row.first()).cloned())
+    .and_then(|v| v.as_i64())
+    .unwrap_or(0)
+        > 0
+}
+
+fn ora_object_priv_expr(priv_name: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM all_tab_privs p \
+         WHERE p.table_schema = :1 AND p.table_name = :2 AND p.privilege = '{priv_name}' \
+           AND (p.grantee = SYS_CONTEXT('USERENV','SESSION_USER') \
+                OR p.grantee = 'PUBLIC' \
+                OR p.grantee IN (SELECT role FROM session_roles)))"
+    )
+}
+
+fn ora_object_kind(conn: &OraConnection, owner: &str, table: &str) -> Result<String, String> {
+    let result = ora_query_rows(
+        conn,
+        "SELECT object_type FROM all_objects \
+         WHERE owner = :1 AND object_name = :2 \
+           AND object_type IN ('TABLE','VIEW','MATERIALIZED VIEW') AND ROWNUM = 1",
+        &[&owner, &table],
+    )?;
+    let object_type = result
+        .rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("table \"{owner}\".\"{table}\" not found"))?;
+    Ok(match object_type {
+        "VIEW" => "view",
+        "MATERIALIZED VIEW" => "materialized_view",
+        _ => "table",
+    }
+    .to_string())
+}
+
+fn ora_primary_keys(conn: &OraConnection, owner: &str, table: &str) -> Vec<String> {
+    ora_query_rows(
+        conn,
+        "SELECT acc.column_name \
+         FROM all_constraints ac \
+         JOIN all_cons_columns acc \
+           ON acc.owner = ac.owner AND acc.constraint_name = ac.constraint_name \
+         WHERE ac.constraint_type = 'P' AND ac.owner = :1 AND ac.table_name = :2 \
+         ORDER BY acc.position",
+        &[&owner, &table],
+    )
+    .map(|r| {
+        r.rows
+            .into_iter()
+            .filter_map(|row| row.first().and_then(|v| v.as_str()).map(str::to_string))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn ora_table_privileges(
+    conn: &OraConnection,
+    owner: &str,
+    table: &str,
+) -> Result<TablePrivileges, String> {
+    let (current_user, current_schema, is_superuser) = ora_whoami(conn)?;
+    let is_owner = owner.eq_ignore_ascii_case(&current_schema);
+
+    let expressions = [
+        ora_object_priv_expr("SELECT"),
+        ora_object_priv_expr("INSERT"),
+        ora_object_priv_expr("UPDATE"),
+        ora_object_priv_expr("DELETE"),
+        ora_object_priv_expr("REFERENCES"),
+        ora_object_priv_expr("TRIGGER"),
+        ora_object_priv_expr("ALTER"),
+    ];
+    let sql = format!(
+        "SELECT {} FROM dual",
+        expressions
+            .iter()
+            .map(|e| format!("CASE WHEN {e} THEN 1 ELSE 0 END"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let result = ora_query_rows(conn, &sql, &[&owner, &table])?;
+    let row = result
+        .rows
+        .first()
+        .ok_or_else(|| "could not read Oracle privileges".to_string())?;
+    let bit = |i: usize| -> bool { row.get(i).and_then(|v| v.as_i64()).unwrap_or(0) != 0 };
+
+    Ok(TablePrivileges {
+        current_user,
+        is_superuser,
+        is_owner,
+        select: is_owner || is_superuser || bit(0) || ora_has_system_priv(conn, "SELECT ANY TABLE"),
+        insert: is_owner || is_superuser || bit(1) || ora_has_system_priv(conn, "INSERT ANY TABLE"),
+        update: is_owner || is_superuser || bit(2) || ora_has_system_priv(conn, "UPDATE ANY TABLE"),
+        delete: is_owner || is_superuser || bit(3) || ora_has_system_priv(conn, "DELETE ANY TABLE"),
+        truncate: is_owner || is_superuser || ora_has_system_priv(conn, "TRUNCATE ANY TABLE"),
+        references: is_owner
+            || is_superuser
+            || bit(4)
+            || ora_has_system_priv(conn, "REFERENCES ANY TABLE"),
+        trigger: is_owner
+            || is_superuser
+            || bit(5)
+            || ora_has_system_priv(conn, "CREATE ANY TRIGGER"),
+        can_alter: is_owner
+            || is_superuser
+            || bit(6)
+            || ora_has_system_priv(conn, "ALTER ANY TABLE"),
+        can_drop: is_owner || is_superuser || ora_has_system_priv(conn, "DROP ANY TABLE"),
+    })
+}
+
+async fn ora_list_databases(conn: Arc<Mutex<OraConnection>>) -> Result<Vec<DatabaseEntry>, String> {
+    ora_with(conn, |c| {
+        let service =
+            ora_scalar_string(c, "SELECT SYS_CONTEXT('USERENV','SERVICE_NAME') FROM dual")
+                .or_else(|| {
+                    ora_scalar_string(c, "SELECT SYS_CONTEXT('USERENV','DB_NAME') FROM dual")
+                })
+                .unwrap_or_else(|| "ORACLE".to_string());
+        let owner = ora_scalar_string(c, "SELECT SYS_CONTEXT('USERENV','SESSION_USER') FROM dual")
+            .unwrap_or_default();
+        let bytes = ora_scalar_i64(c, "SELECT NVL(SUM(bytes),0) FROM user_segments").unwrap_or(0);
+        Ok(vec![DatabaseEntry {
+            name: service,
+            size_pretty: pretty_bytes(bytes),
+            owner,
+            can_connect: true,
+        }])
+    })
+    .await
+}
+
+async fn ora_list_schemas(conn: Arc<Mutex<OraConnection>>) -> Result<Vec<SchemaEntry>, String> {
+    ora_with(conn, |c| {
+        let result = ora_query_rows(
+            c,
+            "SELECT u.username, \
+                    (SELECT COUNT(*) FROM all_tables t \
+                      WHERE t.owner = u.username AND t.nested = 'NO' AND t.dropped = 'NO') \
+                  + (SELECT COUNT(*) FROM all_views v WHERE v.owner = u.username) \
+                  + (SELECT COUNT(*) FROM all_mviews m WHERE m.owner = u.username), \
+                    CASE WHEN u.username = SYS_CONTEXT('USERENV','CURRENT_SCHEMA') \
+                              AND EXISTS (SELECT 1 FROM session_privs sp \
+                                          WHERE sp.privilege = 'CREATE TABLE') \
+                         THEN 1 \
+                         WHEN EXISTS (SELECT 1 FROM session_privs sp \
+                                       WHERE sp.privilege = 'CREATE ANY TABLE') \
+                         THEN 1 ELSE 0 END \
+             FROM all_users u \
+             WHERE u.oracle_maintained = 'N' \
+                OR u.username = SYS_CONTEXT('USERENV','SESSION_USER') \
+             ORDER BY u.username",
+            &[],
+        )?;
+        Ok(result
+            .rows
+            .into_iter()
+            .map(|r| SchemaEntry {
+                name: r.first().and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                table_count: r.get(1).and_then(|v| v.as_i64()).unwrap_or(0),
+                can_usage: true,
+                can_create: r.get(2).and_then(|v| v.as_i64()).unwrap_or(0) != 0,
+            })
+            .collect())
+    })
+    .await
+}
+
+async fn ora_list_tables(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+) -> Result<Vec<TableEntry>, String> {
+    ora_with(conn, move |c| {
+        let result = ora_query_rows(
+            c,
+            "WITH objs AS ( \
+                SELECT t.owner, t.table_name AS name, 'table' AS kind, \
+                       NVL(t.num_rows, 0) AS rows_estimate \
+                FROM all_tables t \
+                WHERE t.owner = :1 AND t.nested = 'NO' AND t.dropped = 'NO' \
+                  AND t.table_name NOT LIKE 'BIN$%' \
+                  AND NOT EXISTS (SELECT 1 FROM all_mviews mv \
+                                   WHERE mv.owner = t.owner AND mv.mview_name = t.table_name) \
+                UNION ALL \
+                SELECT v.owner, v.view_name, 'view', 0 FROM all_views v WHERE v.owner = :1 \
+                UNION ALL \
+                SELECT m.owner, m.mview_name, 'materialized_view', 0 \
+                FROM all_mviews m WHERE m.owner = :1) \
+             SELECT o.name, o.kind, o.rows_estimate, \
+                    (SELECT SUM(s.bytes) FROM all_segments s \
+                      WHERE s.owner = o.owner AND s.segment_name = o.name), \
+                    CASE WHEN o.owner = SYS_CONTEXT('USERENV','CURRENT_SCHEMA') THEN 1 \
+                         WHEN EXISTS (SELECT 1 FROM session_privs sp \
+                                       WHERE sp.privilege = 'SELECT ANY TABLE') THEN 1 \
+                         WHEN EXISTS (SELECT 1 FROM all_tab_privs p \
+                                       WHERE p.table_schema = o.owner AND p.table_name = o.name \
+                                         AND p.privilege = 'SELECT' \
+                                         AND (p.grantee = SYS_CONTEXT('USERENV','SESSION_USER') \
+                                              OR p.grantee = 'PUBLIC' \
+                                              OR p.grantee IN (SELECT role FROM session_roles))) THEN 1 \
+                         ELSE 0 END \
+             FROM objs o ORDER BY o.name",
+            &[&schema],
+        )?;
+        Ok(result
+            .rows
+            .into_iter()
+            .map(|r| TableEntry {
+                schema: schema.clone(),
+                name: r
+                    .first()
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                kind: r.get(1).and_then(|v| v.as_str()).unwrap_or("table").to_string(),
+                rows_estimate: r.get(2).and_then(|v| v.as_i64()).unwrap_or(0),
+                size_pretty: r
+                    .get(3)
+                    .and_then(|v| v.as_i64())
+                    .map(pretty_bytes)
+                    .unwrap_or_else(|| "—".to_string()),
+                can_select: r.get(4).and_then(|v| v.as_i64()).unwrap_or(0) != 0,
+            })
+            .collect())
+    })
+    .await
+}
+
+async fn ora_get_columns(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+) -> Result<Vec<ColumnEntry>, String> {
+    ora_with(conn, move |c| {
+        let result = ora_query_rows(
+            c,
+            "SELECT c.column_name, \
+                    CASE \
+                      WHEN c.data_type IN ('VARCHAR2','NVARCHAR2','CHAR','NCHAR') \
+                        THEN c.data_type || '(' || c.char_length || ')' \
+                      WHEN c.data_type = 'NUMBER' AND c.data_precision IS NOT NULL \
+                        THEN c.data_type || '(' || c.data_precision || \
+                             CASE WHEN NVL(c.data_scale, 0) <> 0 \
+                                  THEN ',' || c.data_scale ELSE '' END || ')' \
+                      WHEN c.data_type = 'RAW' AND c.data_length IS NOT NULL \
+                        THEN 'RAW(' || c.data_length || ')' \
+                      ELSE c.data_type \
+                    END, \
+                    CASE c.nullable WHEN 'Y' THEN 1 ELSE 0 END, \
+                    c.data_default, \
+                    CASE WHEN EXISTS ( \
+                      SELECT 1 FROM all_constraints ac \
+                      JOIN all_cons_columns acc \
+                        ON acc.owner = ac.owner AND acc.constraint_name = ac.constraint_name \
+                      WHERE ac.constraint_type = 'P' AND ac.owner = c.owner \
+                        AND ac.table_name = c.table_name AND acc.column_name = c.column_name \
+                    ) THEN 1 ELSE 0 END \
+             FROM all_tab_columns c \
+             WHERE c.owner = :1 AND c.table_name = :2 \
+             ORDER BY c.column_id",
+            &[&schema, &table],
+        )?;
+        Ok(result
+            .rows
+            .into_iter()
+            .map(|r| ColumnEntry {
+                name: r.first().and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                data_type: r.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                is_nullable: r.get(2).and_then(|v| v.as_i64()).unwrap_or(0) != 0,
+                default_value: r.get(3).and_then(|v| v.as_str()).map(str::to_string),
+                is_primary: r.get(4).and_then(|v| v.as_i64()).unwrap_or(0) != 0,
+            })
+            .collect())
+    })
+    .await
+}
+
+async fn ora_get_table_data(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+    limit: i64,
+    offset: i64,
+    order_by: Option<String>,
+    order_dir: Option<String>,
+) -> Result<TableDataResult, String> {
+    ora_with(conn, move |c| {
+        let kind = ora_object_kind(c, &schema, &table)?;
+        let privileges = ora_table_privileges(c, &schema, &table)?;
+        let primary_keys = ora_primary_keys(c, &schema, &table);
+        let qs = ora_quote_ident(&schema)?;
+        let qt = ora_quote_ident(&table)?;
+        let limit = limit.clamp(1, 1000);
+        let offset = offset.max(0);
+
+        let total = ora_scalar_i64(c, &format!("SELECT COUNT(*) FROM {qs}.{qt}")).unwrap_or(0);
+
+        let mut order_sql = String::new();
+        if let Some(col) = order_by.filter(|c| !c.is_empty()) {
+            let qc = ora_quote_ident(&col)?;
+            let dir = if order_dir.as_deref() == Some("DESC") {
+                "DESC"
+            } else {
+                "ASC"
+            };
+            order_sql = format!(" ORDER BY {qc} {dir}");
+        }
+
+        let mut editable = kind == "table";
+        let page_sql = if editable {
+            format!(
+                "SELECT t.*, ROWIDTOCHAR(t.ROWID) AS \"__postiexplorer_ctid\" \
+                 FROM {qs}.{qt} t{order_sql} OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
+            )
+        } else {
+            format!(
+                "SELECT * FROM {qs}.{qt}{order_sql} \
+                 OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
+            )
+        };
+
+        let t0 = Instant::now();
+        let mut result = match ora_query_rows(c, &page_sql, &[]) {
+            Ok(r) => r,
+            Err(e) if editable => {
+                // No addressable ROWID (rare IOT/edge case): plain read-only page.
+                editable = false;
+                let fallback = format!(
+                    "SELECT * FROM {qs}.{qt}{order_sql} \
+                     OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
+                );
+                ora_query_rows(c, &fallback, &[]).map_err(|_| e)?
+            }
+            Err(e) => return Err(e),
+        };
+        let execution_ms = t0.elapsed().as_millis() as u64;
+
+        let mut ctids = Vec::new();
+        if editable {
+            result.columns.pop();
+            result.types.pop();
+            for row in result.rows.iter_mut() {
+                ctids.push(
+                    row.pop()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_default(),
+                );
+            }
+        } else {
+            ctids = vec![String::new(); result.rows.len()];
+        }
+
+        Ok(TableDataResult {
+            columns: result.columns,
+            column_types: result.types,
+            rows: result.rows,
+            total,
+            limit,
+            offset,
+            execution_ms,
+            ctids,
+            editable,
+            primary_keys,
+            can_select: privileges.select,
+            can_insert: privileges.insert,
+            can_update: privileges.update,
+            can_delete: privileges.delete,
+        })
+    })
+    .await
+}
+
+fn ora_validate_rowid(rowid: &str) -> Result<(), String> {
+    let t = rowid.trim();
+    if t.is_empty() || t.len() > 4000 || t.contains('\0') {
+        return Err(format!("invalid row id: {rowid}"));
+    }
+    Ok(())
+}
+
+async fn ora_insert_row(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+    values: std::collections::HashMap<String, serde_json::Value>,
+) -> Result<u64, String> {
+    ora_with(conn, move |c| {
+        let qs = ora_quote_ident(&schema)?;
+        let qt = ora_quote_ident(&table)?;
+        if values.is_empty() {
+            let first = ora_query_rows(
+                c,
+                "SELECT column_name FROM all_tab_columns \
+                 WHERE owner = :1 AND table_name = :2 ORDER BY column_id \
+                 FETCH FIRST 1 ROWS ONLY",
+                &[&schema, &table],
+            )?
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| format!("table \"{schema}\".\"{table}\" has no columns"))?;
+            let qc = ora_quote_ident(&first)?;
+            let sql = format!("INSERT INTO {qs}.{qt} ({qc}) VALUES (DEFAULT)");
+            return ora_execute_sync(c, &sql, &[]);
+        }
+
+        let mut keys: Vec<_> = values.keys().cloned().collect();
+        keys.sort();
+        let mut cols = Vec::with_capacity(keys.len());
+        let mut placeholders = Vec::with_capacity(keys.len());
+        let mut binds: Vec<Box<dyn ToDbValue>> = Vec::with_capacity(keys.len());
+        for (idx, key) in keys.iter().enumerate() {
+            cols.push(ora_quote_ident(key)?);
+            placeholders.push(format!(":{}", idx + 1));
+            binds.push(ora_bind_value(&values[key]));
+        }
+        let refs: Vec<&dyn ToDbValue> = binds.iter().map(|b| b.as_ref()).collect();
+        let sql = format!(
+            "INSERT INTO {qs}.{qt} ({}) VALUES ({})",
+            cols.join(", "),
+            placeholders.join(", ")
+        );
+        ora_execute_sync(c, &sql, &refs)
+    })
+    .await
+}
+
+async fn ora_update_row(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+    rowid: String,
+    patch: std::collections::HashMap<String, serde_json::Value>,
+    defaults: Vec<String>,
+) -> Result<u64, String> {
+    if patch.is_empty() && defaults.is_empty() {
+        return Err("no changes provided".to_string());
+    }
+    ora_validate_rowid(&rowid)?;
+    ora_with(conn, move |c| {
+        let qs = ora_quote_ident(&schema)?;
+        let qt = ora_quote_ident(&table)?;
+        let mut sets = Vec::new();
+        let mut binds: Vec<Box<dyn ToDbValue>> = Vec::new();
+        let mut keys: Vec<_> = patch.keys().cloned().collect();
+        keys.sort();
+        for key in keys {
+            let qc = ora_quote_ident(&key)?;
+            binds.push(ora_bind_value(&patch[&key]));
+            sets.push(format!("{qc} = :{}", binds.len()));
+        }
+        let mut defaults = defaults;
+        defaults.sort();
+        for key in &defaults {
+            let qc = ora_quote_ident(key)?;
+            sets.push(format!("{qc} = DEFAULT"));
+        }
+        binds.push(Box::new(rowid.clone()));
+        let rowid_bind = binds.len();
+        let refs: Vec<&dyn ToDbValue> = binds.iter().map(|b| b.as_ref()).collect();
+        let sql = format!(
+            "UPDATE {qs}.{qt} SET {} WHERE ROWID = CHARTOROWID(:{rowid_bind})",
+            sets.join(", ")
+        );
+        let n = ora_execute_sync(c, &sql, &refs)?;
+        if n == 0 {
+            return Err(
+                "row no longer exists (it may have been updated or deleted) — please refresh"
+                    .to_string(),
+            );
+        }
+        Ok(n)
+    })
+    .await
+}
+
+async fn ora_delete_rows(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+    rowids: Vec<String>,
+) -> Result<u64, String> {
+    if rowids.is_empty() {
+        return Err("no rows selected".to_string());
+    }
+    if rowids.len() > 1000 {
+        return Err("too many rows selected (max 1000)".to_string());
+    }
+    for rowid in &rowids {
+        ora_validate_rowid(rowid)?;
+    }
+    ora_with(conn, move |c| {
+        let qs = ora_quote_ident(&schema)?;
+        let qt = ora_quote_ident(&table)?;
+        let placeholders: Vec<String> = (1..=rowids.len())
+            .map(|i| format!("CHARTOROWID(:{i})"))
+            .collect();
+        let binds: Vec<Box<dyn ToDbValue>> = rowids
+            .iter()
+            .map(|r| Box::new(r.clone()) as Box<dyn ToDbValue>)
+            .collect();
+        let refs: Vec<&dyn ToDbValue> = binds.iter().map(|b| b.as_ref()).collect();
+        let sql = format!(
+            "DELETE FROM {qs}.{qt} WHERE ROWID IN ({})",
+            placeholders.join(", ")
+        );
+        ora_execute_sync(c, &sql, &refs)
+    })
+    .await
+}
+
+async fn ora_import_rows(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+    columns: Vec<String>,
+    rows: Vec<Vec<serde_json::Value>>,
+) -> Result<u64, String> {
+    if columns.is_empty() {
+        return Err("no columns provided".to_string());
+    }
+    if columns.len() > 100 {
+        return Err("too many columns (max 100)".to_string());
+    }
+    if rows.is_empty() {
+        return Err("no rows provided".to_string());
+    }
+    if rows.len() > 1000 {
+        return Err("too many rows per batch (max 1000 — split the import)".to_string());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut qcols = Vec::with_capacity(columns.len());
+    for column in &columns {
+        let name = column.trim();
+        if name.is_empty() {
+            return Err("column name is required".to_string());
+        }
+        if !seen.insert(name.to_lowercase()) {
+            return Err(format!("duplicate column: {name}"));
+        }
+        qcols.push(ora_quote_ident(name)?);
+    }
+    for (idx, row) in rows.iter().enumerate() {
+        if row.len() != columns.len() {
+            return Err(format!(
+                "row {} has {} values, expected {}",
+                idx + 1,
+                row.len(),
+                columns.len()
+            ));
+        }
+    }
+    ora_with(conn, move |c| {
+        let qs = ora_quote_ident(&schema)?;
+        let qt = ora_quote_ident(&table)?;
+        let placeholders: Vec<String> = (1..=qcols.len()).map(|i| format!(":{i}")).collect();
+        let sql = format!(
+            "INSERT INTO {qs}.{qt} ({}) VALUES ({})",
+            qcols.join(", "),
+            placeholders.join(", ")
+        );
+        for (idx, row) in rows.iter().enumerate() {
+            let binds: Vec<Box<dyn ToDbValue>> = row.iter().map(ora_bind_value).collect();
+            let refs: Vec<&dyn ToDbValue> = binds.iter().map(|b| b.as_ref()).collect();
+            if let Err(e) = c.execute(&sql, &refs) {
+                let _ = c.rollback();
+                return Err(format!("row {} failed: {}", idx + 1, ora_err(e)));
+            }
+        }
+        c.commit().map_err(ora_err)?;
+        Ok(rows.len() as u64)
+    })
+    .await
+}
+
+fn ora_execute_sync(
+    conn: &OraConnection,
+    sql: &str,
+    binds: &[&dyn ToDbValue],
+) -> Result<u64, String> {
+    let mut stmt = conn
+        .statement(sql)
+        .map_err(ora_err)?
+        .build()
+        .map_err(ora_err)?;
+    let result = stmt.execute(binds).map_err(ora_err)?;
+    conn.commit().map_err(ora_err)?;
+    Ok(result.rows_affected())
+}
+
+fn ora_execute_single(conn: &OraConnection, sql: &str) -> Result<QueryResult, String> {
+    let stmt = conn
+        .statement(sql)
+        .map_err(ora_err)?
+        .build()
+        .map_err(ora_err)?;
+    let command = ora_first_keyword(sql);
+    let is_query = stmt.is_query();
+    let is_dml = stmt.is_dml();
+    let is_ddl = stmt.is_ddl();
+    let is_plsql = stmt.is_plsql();
+    let t0 = Instant::now();
+
+    if is_query {
+        let mut cursor = stmt.query(&[]).map_err(ora_err)?;
+        let columns: Vec<String> = cursor
+            .columns()
+            .iter()
+            .map(|c| c.name().to_string())
+            .collect();
+        let mut rows = Vec::new();
+        while let Some(item) = cursor.next() {
+            let row = item.map_err(ora_err)?;
+            let n = row.columns().len();
+            rows.push((0..n).map(|i| ora_cell_to_json(&row, i)).collect());
+        }
+        return Ok(QueryResult {
+            row_count: rows.len(),
+            columns,
+            rows,
+            execution_ms: t0.elapsed().as_millis() as u64,
+            command: if command.is_empty() {
+                "SELECT".to_string()
+            } else {
+                command
+            },
+            notice: None,
+        });
+    }
+
+    let mut stmt = stmt;
+    let result = stmt.execute(&[]).map_err(ora_err)?;
+    conn.commit().map_err(ora_err)?;
+    let affected = result.rows_affected();
+    let notice = if is_dml {
+        format!("{affected} rows affected")
+    } else if is_plsql {
+        "PL/SQL block executed".to_string()
+    } else if is_ddl {
+        "DDL executed".to_string()
+    } else {
+        format!("{affected} rows affected")
+    };
+    Ok(QueryResult {
+        columns: vec![],
+        rows: vec![],
+        row_count: affected as usize,
+        execution_ms: t0.elapsed().as_millis() as u64,
+        command: if command.is_empty() {
+            "OK".to_string()
+        } else {
+            command
+        },
+        notice: Some(notice),
+    })
+}
+
+async fn ora_execute_sql(
+    conn: Arc<Mutex<OraConnection>>,
+    sql: String,
+) -> Result<QueryResult, String> {
+    let sql = sql.trim().to_string();
+    if sql.is_empty() {
+        return Err("empty query".to_string());
+    }
+    ora_with(conn, move |c| ora_execute_single(c, &sql)).await
+}
+
+async fn ora_execute_sql_batch(
+    conn: Arc<Mutex<OraConnection>>,
+    sql: String,
+) -> Result<BatchQueryResult, String> {
+    let stmts: Vec<String> = split_statements_oracle(&sql)
+        .into_iter()
+        .filter(|s| !statement_is_empty(s))
+        .collect();
+    if stmts.is_empty() {
+        return Err("empty query".to_string());
+    }
+    if stmts.len() > 100 {
+        return Err("too many statements (max 100 per batch)".to_string());
+    }
+    ora_with(conn, move |c| {
+        let t0 = Instant::now();
+        let mut results = Vec::with_capacity(stmts.len());
+        for (idx, stmt) in stmts.iter().enumerate() {
+            match ora_execute_single(c, stmt) {
+                Ok(r) => results.push(r),
+                Err(e) => return Err(format!("statement {} failed: {}", idx + 1, e)),
+            }
+        }
+        Ok(BatchQueryResult {
+            results,
+            execution_ms: t0.elapsed().as_millis() as u64,
+        })
+    })
+    .await
+}
+
+async fn ora_server_info(conn: Arc<Mutex<OraConnection>>) -> Result<ServerInfo, String> {
+    ora_with(conn, |c| {
+        let version = ora_server_version(c).unwrap_or_else(|| "Oracle Database".to_string());
+        let database = ora_scalar_string(c, "SELECT SYS_CONTEXT('USERENV','DB_NAME') FROM dual")
+            .unwrap_or_default();
+        let bytes = ora_scalar_i64(c, "SELECT NVL(SUM(bytes),0) FROM user_segments").unwrap_or(0);
+        let table_count = ora_scalar_i64(c, "SELECT COUNT(*) FROM user_tables").unwrap_or(0);
+        let connection_count =
+            ora_scalar_i64(c, "SELECT COUNT(*) FROM v$session WHERE type = 'USER'").unwrap_or(1);
+        let max_connections = ora_scalar_i64(
+            c,
+            "SELECT TO_NUMBER(value) FROM v$parameter WHERE name = 'sessions'",
+        )
+        .unwrap_or(0);
+        let secs = ora_scalar_i64(
+            c,
+            "SELECT ROUND((SYSDATE - startup_time) * 86400) FROM v$instance",
+        )
+        .unwrap_or(0);
+        Ok(ServerInfo {
+            version,
+            uptime: format!(
+                "{}d {:02}:{:02}",
+                secs / 86400,
+                (secs % 86400) / 3600,
+                (secs % 3600) / 60
+            ),
+            database,
+            size_pretty: pretty_bytes(bytes),
+            table_count,
+            connection_count,
+            max_connections,
+        })
+    })
+    .await
+}
+
+async fn ora_get_er_model(conn: Arc<Mutex<OraConnection>>) -> Result<ErModel, String> {
+    ora_with(conn, |c| {
+        let table_rows = ora_query_rows(
+            c,
+            "SELECT t.owner, t.table_name, 'table', NVL(t.num_rows, 0), \
+                    (SELECT SUM(s.bytes) FROM all_segments s \
+                      WHERE s.owner = t.owner AND s.segment_name = t.table_name) \
+             FROM all_tables t \
+             WHERE t.nested = 'NO' AND t.dropped = 'NO' AND t.table_name NOT LIKE 'BIN$%' \
+               AND NOT EXISTS (SELECT 1 FROM all_mviews mv \
+                                WHERE mv.owner = t.owner AND mv.mview_name = t.table_name) \
+               AND t.owner NOT IN (SELECT username FROM all_users WHERE oracle_maintained = 'Y') \
+             UNION ALL \
+             SELECT v.owner, v.view_name, 'view', 0, NULL FROM all_views v \
+             WHERE v.owner NOT IN (SELECT username FROM all_users WHERE oracle_maintained = 'Y') \
+             UNION ALL \
+             SELECT m.owner, m.mview_name, 'materialized_view', 0, NULL FROM all_mviews m \
+             WHERE m.owner NOT IN (SELECT username FROM all_users WHERE oracle_maintained = 'Y') \
+             ORDER BY 1, 2",
+            &[],
+        )?;
+
+        let column_rows = ora_query_rows(
+            c,
+            "SELECT c.owner, c.table_name, c.column_name, \
+                    CASE \
+                      WHEN c.data_type IN ('VARCHAR2','NVARCHAR2','CHAR','NCHAR') \
+                        THEN c.data_type || '(' || c.char_length || ')' \
+                      WHEN c.data_type = 'NUMBER' AND c.data_precision IS NOT NULL \
+                        THEN c.data_type || '(' || c.data_precision || \
+                             CASE WHEN NVL(c.data_scale, 0) <> 0 \
+                                  THEN ',' || c.data_scale ELSE '' END || ')' \
+                      WHEN c.data_type = 'RAW' AND c.data_length IS NOT NULL \
+                        THEN 'RAW(' || c.data_length || ')' \
+                      ELSE c.data_type \
+                    END, \
+                    CASE c.nullable WHEN 'Y' THEN 1 ELSE 0 END, \
+                    c.data_default, \
+                    CASE WHEN EXISTS ( \
+                      SELECT 1 FROM all_constraints ac \
+                      JOIN all_cons_columns acc \
+                        ON acc.owner = ac.owner AND acc.constraint_name = ac.constraint_name \
+                      WHERE ac.constraint_type = 'P' AND ac.owner = c.owner \
+                        AND ac.table_name = c.table_name AND acc.column_name = c.column_name \
+                    ) THEN 1 ELSE 0 END \
+             FROM all_tab_columns c \
+             WHERE c.owner NOT IN \
+                   (SELECT username FROM all_users WHERE oracle_maintained = 'Y') \
+             ORDER BY c.owner, c.table_name, c.column_id",
+            &[],
+        )?;
+
+        use std::collections::HashMap as Map;
+        let mut columns_by_table: Map<(String, String), Vec<ColumnEntry>> = Map::new();
+        for r in column_rows.rows {
+            let owner = r.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let table = r.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let entry = ColumnEntry {
+                name: r.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                data_type: r.get(3).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                is_nullable: r.get(4).and_then(|v| v.as_i64()).unwrap_or(0) != 0,
+                default_value: r.get(5).and_then(|v| v.as_str()).map(str::to_string),
+                is_primary: r.get(6).and_then(|v| v.as_i64()).unwrap_or(0) != 0,
+            };
+            columns_by_table
+                .entry((owner, table))
+                .or_default()
+                .push(entry);
+        }
+
+        let mut tables = Vec::with_capacity(table_rows.rows.len());
+        for r in table_rows.rows {
+            let schema = r.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = r.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let kind = r
+                .get(2)
+                .and_then(|v| v.as_str())
+                .unwrap_or("table")
+                .to_string();
+            let rows_estimate = r.get(3).and_then(|v| v.as_i64()).unwrap_or(0);
+            let size_pretty = r
+                .get(4)
+                .and_then(|v| v.as_i64())
+                .map(pretty_bytes)
+                .unwrap_or_else(|| "—".to_string());
+            let columns = columns_by_table
+                .remove(&(schema.clone(), name.clone()))
+                .unwrap_or_default();
+            tables.push(ErTable {
+                schema,
+                name,
+                kind,
+                rows_estimate,
+                size_pretty,
+                columns,
+            });
+        }
+
+        let fk_rows = ora_query_rows(
+            c,
+            "SELECT c.constraint_name, c.owner, c.table_name, cc.column_name, \
+                    r.owner, r.table_name, rcc.column_name \
+             FROM all_constraints c \
+             JOIN all_cons_columns cc \
+               ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name \
+             JOIN all_constraints r \
+               ON r.owner = c.r_owner AND r.constraint_name = c.r_constraint_name \
+             JOIN all_cons_columns rcc \
+               ON rcc.owner = r.owner AND rcc.constraint_name = r.constraint_name \
+              AND rcc.position = cc.position \
+             WHERE c.constraint_type = 'R' \
+               AND c.owner NOT IN (SELECT username FROM all_users WHERE oracle_maintained = 'Y') \
+               AND r.owner NOT IN (SELECT username FROM all_users WHERE oracle_maintained = 'Y') \
+             ORDER BY c.owner, c.table_name, cc.position",
+            &[],
+        )?;
+
+        let relations = fk_rows
+            .rows
+            .into_iter()
+            .map(|r| ErRelation {
+                constraint_name: r.first().and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                source_schema: r.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                source_table: r.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                source_column: r.get(3).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                target_schema: r.get(4).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                target_table: r.get(5).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                target_column: r.get(6).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            })
+            .collect();
+
+        Ok(ErModel { tables, relations })
+    })
+    .await
+}
+
+async fn ora_get_table_privileges(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+) -> Result<TablePrivileges, String> {
+    if schema.is_empty() || table.is_empty() {
+        return Err("schema and table are required".to_string());
+    }
+    ora_with(conn, move |c| {
+        ora_object_kind(c, &schema, &table)?;
+        ora_table_privileges(c, &schema, &table)
+    })
+    .await
+}
+
+async fn ora_get_schema_privileges(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+) -> Result<SchemaPrivileges, String> {
+    if schema.is_empty() {
+        return Err("schema is required".to_string());
+    }
+    ora_with(conn, move |c| {
+        let exists = ora_query_rows(
+            c,
+            "SELECT COUNT(*) FROM all_users WHERE username = :1",
+            &[&schema],
+        )?
+        .rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+        if exists == 0 {
+            return Err(format!("schema \"{schema}\" not found"));
+        }
+        let (current_user, current_schema, is_superuser) = ora_whoami(c)?;
+        let is_owner = schema.eq_ignore_ascii_case(&current_schema);
+        let can_create = (is_owner && ora_has_system_priv(c, "CREATE TABLE"))
+            || ora_has_system_priv(c, "CREATE ANY TABLE");
+        Ok(SchemaPrivileges {
+            current_user,
+            is_superuser,
+            is_owner,
+            usage: true,
+            create: can_create,
+        })
+    })
+    .await
+}
+
+fn ora_column_sql(col: &NewColumnDef, inline_pk: bool) -> Result<String, String> {
+    if col.name.trim().is_empty() {
+        return Err("column name is required".to_string());
+    }
+    let qc = ora_quote_ident(col.name.trim())?;
+    let data_type = validate_column_type(&col.data_type)?;
+    let mut sql = format!("{qc} {data_type}");
+    if let Some(default) = col.default_value.as_deref() {
+        let trimmed = default.trim();
+        if !trimmed.is_empty() {
+            sql.push_str(&format!(" DEFAULT {}", validate_default_expr(trimmed)?));
+        }
+    }
+    if !col.is_nullable {
+        sql.push_str(" NOT NULL");
+    }
+    if inline_pk && col.is_primary {
+        sql.push_str(" PRIMARY KEY");
+    }
+    Ok(sql)
+}
+
+async fn ora_create_table(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+    columns: Vec<NewColumnDef>,
+) -> Result<u64, String> {
+    ora_validate_table_name(&table)?;
+    let qs = ora_quote_ident(&schema)?;
+    let qt = ora_quote_ident(table.trim())?;
+    if columns.is_empty() {
+        return Err("at least one column is required".to_string());
+    }
+    if columns.len() > 100 {
+        return Err("too many columns (max 100)".to_string());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for column in &columns {
+        let name = column.name.trim();
+        if name.is_empty() {
+            return Err("column name is required".to_string());
+        }
+        if !seen.insert(name.to_lowercase()) {
+            return Err(format!("duplicate column name: {name}"));
+        }
+    }
+    let pk_cols: Vec<String> = columns
+        .iter()
+        .filter(|c| c.is_primary)
+        .map(|c| ora_quote_ident(c.name.trim()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let inline_pk = pk_cols.len() == 1;
+    let mut defs = Vec::with_capacity(columns.len() + 1);
+    for column in &columns {
+        defs.push(ora_column_sql(column, inline_pk)?);
+    }
+    if pk_cols.len() > 1 {
+        let constraint = ora_quote_ident(&format!("{}_pk", table.trim().to_lowercase()))?;
+        defs.push(format!(
+            "CONSTRAINT {constraint} PRIMARY KEY ({})",
+            pk_cols.join(", ")
+        ));
+    }
+    let sql = format!("CREATE TABLE {qs}.{qt} ({})", defs.join(", "));
+    ora_with(conn, move |c| ora_execute_sync(c, &sql, &[])).await
+}
+
+async fn ora_drop_table(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+) -> Result<u64, String> {
+    let qs = ora_quote_ident(&schema)?;
+    let qt = ora_quote_ident(&table)?;
+    let sql = format!("DROP TABLE {qs}.{qt}");
+    ora_with(conn, move |c| ora_execute_sync(c, &sql, &[])).await
+}
+
+async fn ora_add_column(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+    column: NewColumnDef,
+) -> Result<u64, String> {
+    let qs = ora_quote_ident(&schema)?;
+    let qt = ora_quote_ident(&table)?;
+    let definition = ora_column_sql(&column, column.is_primary)?;
+    let sql = format!("ALTER TABLE {qs}.{qt} ADD ({definition})");
+    ora_with(conn, move |c| ora_execute_sync(c, &sql, &[])).await
+}
+
+async fn ora_drop_column(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+    column: String,
+) -> Result<u64, String> {
+    let qs = ora_quote_ident(&schema)?;
+    let qt = ora_quote_ident(&table)?;
+    let qc = ora_quote_ident(&column)?;
+    let sql = format!("ALTER TABLE {qs}.{qt} DROP COLUMN {qc}");
+    ora_with(conn, move |c| ora_execute_sync(c, &sql, &[])).await
+}
+
+async fn ora_rename_column(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+    old_name: String,
+    new_name: String,
+) -> Result<u64, String> {
+    if new_name.trim().is_empty() {
+        return Err("new column name is required".to_string());
+    }
+    let qs = ora_quote_ident(&schema)?;
+    let qt = ora_quote_ident(&table)?;
+    let qo = ora_quote_ident(&old_name)?;
+    let qn = ora_quote_ident(new_name.trim())?;
+    let sql = format!("ALTER TABLE {qs}.{qt} RENAME COLUMN {qo} TO {qn}");
+    ora_with(conn, move |c| ora_execute_sync(c, &sql, &[])).await
+}
+
+async fn ora_alter_column_type(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+    column: String,
+    new_type: String,
+) -> Result<u64, String> {
+    let qs = ora_quote_ident(&schema)?;
+    let qt = ora_quote_ident(&table)?;
+    let qc = ora_quote_ident(&column)?;
+    let data_type = validate_column_type(&new_type)?;
+    let sql = format!("ALTER TABLE {qs}.{qt} MODIFY ({qc} {data_type})");
+    ora_with(conn, move |c| ora_execute_sync(c, &sql, &[])).await
+}
+
+async fn ora_set_column_nullable(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+    column: String,
+    nullable: bool,
+) -> Result<u64, String> {
+    let qs = ora_quote_ident(&schema)?;
+    let qt = ora_quote_ident(&table)?;
+    let qc = ora_quote_ident(&column)?;
+    let action = if nullable { "NULL" } else { "NOT NULL" };
+    let sql = format!("ALTER TABLE {qs}.{qt} MODIFY ({qc} {action})");
+    ora_with(conn, move |c| ora_execute_sync(c, &sql, &[])).await
+}
+
+async fn ora_set_column_default(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+    column: String,
+    default_value: Option<String>,
+) -> Result<u64, String> {
+    let qs = ora_quote_ident(&schema)?;
+    let qt = ora_quote_ident(&table)?;
+    let qc = ora_quote_ident(&column)?;
+    let expression = match default_value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(expr) => validate_default_expr(expr)?,
+        None => "NULL".to_string(),
+    };
+    let sql = format!("ALTER TABLE {qs}.{qt} MODIFY ({qc} DEFAULT {expression})");
+    ora_with(conn, move |c| ora_execute_sync(c, &sql, &[])).await
+}
+
+async fn ora_get_table_ddl(
+    conn: Arc<Mutex<OraConnection>>,
+    schema: String,
+    table: String,
+) -> Result<TableDdl, String> {
+    ora_with(conn, move |c| {
+        let kind = ora_object_kind(c, &schema, &table)?;
+        let object_type = match kind.as_str() {
+            "view" => "VIEW",
+            "materialized_view" => "MATERIALIZED_VIEW",
+            _ => "TABLE",
+        };
+        let result = ora_query_rows(
+            c,
+            "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM dual",
+            &[&object_type, &table, &schema],
+        )?;
+        let ddl = result
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("could not read DDL for \"{schema}\".\"{table}\""))?;
+        let mut ddl = ddl.trim().to_string();
+        if !ddl.ends_with(';') {
+            ddl.push(';');
+        }
+        Ok(TableDdl {
+            schema,
+            table,
+            kind,
+            ddl,
+        })
+    })
+    .await
+}
+
+// ── Oracle multi-statement splitter ────────────────────────────
+// Regular SQL is split on top-level `;`. Anonymous PL/SQL blocks
+// (`DECLARE … END;` / `BEGIN … END;`) keep their terminating semicolon and
+// are split when block depth returns to zero. Stored program units
+// (`CREATE PROCEDURE/FUNCTION/PACKAGE/TRIGGER …`) are terminated by a `/`
+// line (SQL*Plus style) so their internal semicolons are preserved.
+
+struct OraSplitState {
+    cur: String,
+    first_word_done: bool,
+    maybe_procedural: bool,
+    plsql: bool,
+    plsql_terminator: bool,
+    depth: i32,
+    skip_first_begin: bool,
+    pending_end: bool,
+}
+
+impl OraSplitState {
+    fn new() -> Self {
+        Self {
+            cur: String::new(),
+            first_word_done: false,
+            maybe_procedural: false,
+            plsql: false,
+            plsql_terminator: false,
+            depth: 0,
+            skip_first_begin: false,
+            pending_end: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn resolve_end(&mut self, next: Option<&str>) {
+        if self.pending_end {
+            let skip = matches!(next, Some("IF") | Some("LOOP") | Some("CASE"));
+            if !skip {
+                self.depth -= 1;
+            }
+            self.pending_end = false;
+        }
+    }
+
+    fn word(&mut self, word: &str) {
+        let upper = word.to_ascii_uppercase();
+        if !self.first_word_done {
+            self.first_word_done = true;
+            match upper.as_str() {
+                "DECLARE" => {
+                    self.plsql = true;
+                    self.depth = 1;
+                    self.skip_first_begin = true;
+                }
+                "BEGIN" => {
+                    self.plsql = true;
+                    self.depth = 1;
+                }
+                "CREATE" => {
+                    self.maybe_procedural = true;
+                }
+                _ => {}
+            }
+            return;
+        }
+        self.resolve_end(Some(&upper));
+        if self.maybe_procedural {
+            if matches!(
+                upper.as_str(),
+                "PROCEDURE" | "FUNCTION" | "PACKAGE" | "TRIGGER" | "TYPE"
+            ) {
+                self.plsql = true;
+                self.plsql_terminator = true;
+            } else if matches!(
+                upper.as_str(),
+                "TABLE" | "VIEW" | "MATERIALIZED" | "INDEX" | "SEQUENCE" | "SYNONYM"
+            ) {
+                self.maybe_procedural = false;
+            }
+        }
+        if self.plsql && !self.plsql_terminator {
+            match upper.as_str() {
+                "BEGIN" => {
+                    if self.skip_first_begin {
+                        self.skip_first_begin = false;
+                    } else {
+                        self.depth += 1;
+                    }
+                }
+                "DECLARE" => self.depth += 1,
+                "END" => self.pending_end = true,
+                _ => {}
+            }
+        }
+    }
+}
+
+fn ora_slash_line(chars: &[char], i: usize) -> bool {
+    let mut j = i;
+    while j > 0 && chars[j - 1] != '\n' {
+        if !chars[j - 1].is_whitespace() {
+            return false;
+        }
+        j -= 1;
+    }
+    let mut k = i + 1;
+    while k < chars.len() && chars[k] != '\n' {
+        if !chars[k].is_whitespace() {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn split_statements_oracle(sql: &str) -> Vec<String> {
+    let chars: Vec<char> = sql.chars().collect();
+    let n = chars.len();
+    let mut out = Vec::new();
+    let mut state = OraSplitState::new();
+    let mut word = String::new();
+    let mut i = 0usize;
+
+    macro_rules! flush_word {
+        () => {
+            if !word.is_empty() {
+                state.word(&word);
+                word.clear();
+            }
+        };
+    }
+
+    while i < n {
+        let c = chars[i];
+
+        // Line comment.
+        if c == '-' && i + 1 < n && chars[i + 1] == '-' {
+            flush_word!();
+            state.cur.push('-');
+            state.cur.push('-');
+            i += 2;
+            while i < n && chars[i] != '\n' {
+                state.cur.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment (Oracle doesn't nest, but nesting is harmless here).
+        if c == '/' && i + 1 < n && chars[i + 1] == '*' {
+            flush_word!();
+            let mut depth = 1usize;
+            state.cur.push('/');
+            state.cur.push('*');
+            i += 2;
+            while i < n && depth > 0 {
+                if chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
+                    depth += 1;
+                    state.cur.push('/');
+                    state.cur.push('*');
+                    i += 2;
+                } else if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
+                    depth -= 1;
+                    state.cur.push('*');
+                    state.cur.push('/');
+                    i += 2;
+                } else {
+                    state.cur.push(chars[i]);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Single-quoted string, including Oracle q'[...]' alternative quoting.
+        if c == '\'' {
+            let trimmed = state.cur.trim_end();
+            let is_q_quote = {
+                let mut iter = trimmed.chars().rev();
+                match (iter.next(), iter.next()) {
+                    (Some(q), prev) if q == 'q' || q == 'Q' => prev
+                        .map(|p| !(p.is_alphanumeric() || p == '_' || p == '$' || p == '#'))
+                        .unwrap_or(true),
+                    _ => false,
+                }
+            };
+            if is_q_quote && i + 1 < n {
+                word.clear();
+                let open = chars[i + 1];
+                let close = match open {
+                    '[' => ']',
+                    '{' => '}',
+                    '(' => ')',
+                    '<' => '>',
+                    other => other,
+                };
+                state.cur.push('\'');
+                state.cur.push(open);
+                i += 2;
+                while i < n {
+                    if chars[i] == close && i + 1 < n && chars[i + 1] == '\'' {
+                        state.cur.push(close);
+                        state.cur.push('\'');
+                        i += 2;
+                        break;
+                    }
+                    state.cur.push(chars[i]);
+                    i += 1;
+                }
+                continue;
+            }
+            flush_word!();
+            state.cur.push('\'');
+            i += 1;
+            while i < n {
+                let d = chars[i];
+                state.cur.push(d);
+                if d == '\'' {
+                    if i + 1 < n && chars[i + 1] == '\'' {
+                        state.cur.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Double-quoted identifier.
+        if c == '"' {
+            flush_word!();
+            state.cur.push('"');
+            i += 1;
+            while i < n {
+                state.cur.push(chars[i]);
+                if chars[i] == '"' {
+                    if i + 1 < n && chars[i + 1] == '"' {
+                        state.cur.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Identifier word characters.
+        if c.is_alphanumeric() || c == '_' || c == '$' || c == '#' {
+            state.cur.push(c);
+            word.push(c);
+            i += 1;
+            continue;
+        }
+
+        flush_word!();
+
+        // A `/` alone on its line terminates the current statement.
+        if c == '/' && ora_slash_line(&chars, i) && !state.cur.trim().is_empty() {
+            let mut stmt = state.cur.trim().to_string();
+            if !state.plsql {
+                stmt = stmt.trim_end_matches(';').trim().to_string();
+            }
+            if !stmt.is_empty() {
+                out.push(stmt);
+            }
+            state.reset();
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if c == ';' {
+            if state.plsql && !state.plsql_terminator {
+                state.resolve_end(None);
+                if state.depth <= 0 {
+                    state.cur.push(';');
+                    let stmt = state.cur.trim().to_string();
+                    if !stmt.is_empty() {
+                        out.push(stmt);
+                    }
+                    state.reset();
+                } else {
+                    state.cur.push(';');
+                }
+                i += 1;
+                continue;
+            }
+            if state.plsql_terminator {
+                state.cur.push(';');
+                i += 1;
+                continue;
+            }
+            let stmt = state.cur.trim().to_string();
+            if !stmt.is_empty() {
+                out.push(stmt);
+            }
+            state.reset();
+            i += 1;
+            continue;
+        }
+
+        state.cur.push(c);
+        i += 1;
+    }
+
+    flush_word!();
+    state.resolve_end(None);
+    let mut stmt = state.cur.trim().to_string();
+    if !state.plsql {
+        stmt = stmt.trim_end_matches(';').trim().to_string();
+    }
+    if !stmt.is_empty() {
+        out.push(stmt);
+    }
+    out
+}
+
+#[cfg(test)]
+mod oracle_tests {
+    use super::*;
+
+    #[test]
+    fn split_regular_statements_strips_terminators() {
+        let parts = split_statements_oracle("SELECT 1 FROM dual;\nSELECT 2 FROM dual;\n");
+        assert_eq!(parts, vec!["SELECT 1 FROM dual", "SELECT 2 FROM dual"]);
+    }
+
+    #[test]
+    fn split_keeps_semicolons_in_strings_and_q_quotes() {
+        let parts = split_statements_oracle(
+            "SELECT 'a;b' FROM dual; SELECT q'[x;y]' FROM dual; SELECT 1 FROM dual",
+        );
+        assert_eq!(parts.len(), 3);
+        assert!(parts[0].contains("'a;b'"));
+        assert!(parts[1].contains("q'[x;y]'"));
+    }
+
+    #[test]
+    fn split_anonymous_plsql_block_keeps_inner_semicolons() {
+        let parts = split_statements_oracle(
+            "BEGIN NULL; IF 1 = 1 THEN NULL; END IF; END;\nSELECT 1 FROM dual;",
+        );
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].starts_with("BEGIN"));
+        assert!(parts[0].ends_with("END;"));
+        assert_eq!(parts[1], "SELECT 1 FROM dual");
+    }
+
+    #[test]
+    fn split_stored_procedure_uses_slash_terminator() {
+        let sql = "CREATE OR REPLACE PROCEDURE p AS\nBEGIN\n  NULL;\nEND;\n/\nSELECT 1 FROM dual;";
+        let parts = split_statements_oracle(sql);
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].contains("CREATE OR REPLACE PROCEDURE"));
+        assert!(parts[0].ends_with("END;"));
+        assert_eq!(parts[1], "SELECT 1 FROM dual");
+    }
+
+    #[test]
+    fn pretty_bytes_formats_units() {
+        assert_eq!(pretty_bytes(0), "0 B");
+        assert_eq!(pretty_bytes(512), "512 B");
+        assert_eq!(pretty_bytes(1024), "1.0 kB");
+        assert_eq!(pretty_bytes(1024 * 1024), "1.0 MB");
+    }
+
+    #[test]
+    fn connect_string_uses_service_name() {
+        let profile = ConnectionProfile {
+            id: "t".into(),
+            name: "t".into(),
+            host: "db.example.com".into(),
+            port: 1521,
+            user: "scott".into(),
+            password: "tiger".into(),
+            database: "ORCLPDB1".into(),
+            sslmode: "disable".into(),
+            engine: "oracle".into(),
+        };
+        assert_eq!(
+            ora_connect_string(&profile).unwrap(),
+            "db.example.com:1521/ORCLPDB1"
+        );
+        let mut descriptor = profile.clone();
+        descriptor.database = "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1521)))".into();
+        assert_eq!(
+            ora_connect_string(&descriptor).unwrap(),
+            descriptor.database
+        );
+        let mut empty = profile;
+        empty.database = "  ".into();
+        assert!(ora_connect_string(&empty).is_err());
+    }
+
+    #[test]
+    fn oracle_identifier_quoting_rejects_embedded_quotes() {
+        assert_eq!(ora_quote_ident("EMP").unwrap(), "\"EMP\"");
+        assert!(ora_quote_ident("A\"B").is_err());
+        assert!(ora_quote_ident("").is_err());
+    }
 }

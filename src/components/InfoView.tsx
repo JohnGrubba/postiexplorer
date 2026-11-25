@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { Activity, Database, HardDrive, Table2 } from "lucide-react";
 import { getServerInfo } from "../lib/api";
-import type { ServerInfo } from "../types";
+import type { DbEngine, ServerInfo } from "../types";
 
-export default function InfoView({ connected }: { connected: boolean }) {
+export default function InfoView({ connected, engine }: { connected: boolean; engine: DbEngine }) {
   const [info, setInfo] = useState<ServerInfo | null>(null);
 
   useEffect(() => {
@@ -38,8 +38,9 @@ export default function InfoView({ connected }: { connected: boolean }) {
         <div className="text-sm font-semibold text-white">Uptime</div>
         <div className="mt-1 font-mono text-[13px] text-slate-300">{info.uptime}</div>
         <div className="mt-3 text-xs leading-relaxed text-slate-500">
-          Advanced panels (extensions, roles, vacuum stats, replication, locks) are stubbed for the next milestone. The
-          Rust backend already exposes a modular command layer — see <span className="font-mono text-slate-400">src-tauri/src/db.rs</span>.
+          {engine === "oracle"
+            ? "Oracle server stats come from USER_SEGMENTS, USER_TABLES, V$SESSION, V$PARAMETER and V$INSTANCE (readable values degrade gracefully when a dictionary view is restricted). Role management and logical dump/restore are PostgreSQL-only in this build."
+            : "Advanced panels (extensions, roles, vacuum stats, replication, locks) are stubbed for the next milestone. The Rust backend already exposes a modular command layer — see src-tauri/src/db.rs."}
         </div>
       </div>
     </div>

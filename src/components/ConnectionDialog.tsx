@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { X } from "lucide-react";
-import type { ConnectionProfile, SslMode } from "../types";
+import type { ConnectionProfile, DbEngine, SslMode } from "../types";
 
 interface Props {
   initial: ConnectionProfile;
@@ -17,6 +17,29 @@ export default function ConnectionDialog({ initial, onSave, onClose, onTest }: P
   function set<K extends keyof ConnectionProfile>(k: K, v: ConnectionProfile[K]) {
     setForm((f) => ({ ...f, [k]: v }));
   }
+
+  function switchEngine(engine: DbEngine) {
+    setForm((f) => {
+      if (engine === f.engine) return f;
+      if (engine === "oracle") {
+        return {
+          ...f,
+          engine,
+          port: f.port === 5432 ? 1521 : f.port,
+          user: f.user === "postgres" ? "system" : f.user,
+          database: f.database === "postgres" ? "" : f.database,
+        };
+      }
+      return {
+        ...f,
+        engine,
+        port: f.port === 1521 ? 5432 : f.port,
+        user: f.user === "system" ? "postgres" : f.user,
+      };
+    });
+  }
+
+  const oracle = form.engine === "oracle";
 
   async function test() {
     setTesting(true);
@@ -45,10 +68,23 @@ export default function ConnectionDialog({ initial, onSave, onClose, onTest }: P
           </button>
         </div>
         <div className="max-h-[70vh] space-y-2.5 overflow-y-auto p-4">
-          <label className="block text-xs text-slate-400">
-            Name
-            <input className={`${input} mt-1`} value={form.name} onChange={(e) => set("name", e.target.value)} />
-          </label>
+          <div className="grid grid-cols-[1fr_1fr] gap-2">
+            <label className="block text-xs text-slate-400">
+              Name
+              <input className={`${input} mt-1`} value={form.name} onChange={(e) => set("name", e.target.value)} />
+            </label>
+            <label className="block text-xs text-slate-400">
+              Engine
+              <select
+                className={`${input} mt-1`}
+                value={form.engine}
+                onChange={(e) => switchEngine(e.target.value as DbEngine)}
+              >
+                <option value="postgres">PostgreSQL</option>
+                <option value="oracle">Oracle</option>
+              </select>
+            </label>
+          </div>
           <div className="grid grid-cols-[1fr_90px] gap-2">
             <label className="block text-xs text-slate-400">
               Host
@@ -79,25 +115,43 @@ export default function ConnectionDialog({ initial, onSave, onClose, onTest }: P
               />
             </label>
           </div>
-          <div className="grid grid-cols-2 gap-2">
-            <label className="block text-xs text-slate-400">
-              Database <span className="text-slate-600">(optional — pick after connecting)</span>
-              <input
-                className={`${input} mt-1 font-mono`}
-                placeholder="postgres"
-                value={form.database}
-                onChange={(e) => set("database", e.target.value)}
-              />
-            </label>
-            <label className="block text-xs text-slate-400">
-              SSL mode
-              <select className={`${input} mt-1`} value={form.sslmode} onChange={(e) => set("sslmode", e.target.value as SslMode)}>
-                <option value="prefer">prefer</option>
-                <option value="disable">disable</option>
-                <option value="require">require</option>
-              </select>
-            </label>
-          </div>
+          {oracle ? (
+            <>
+              <label className="block text-xs text-slate-400">
+                Service <span className="text-slate-600">(required — service name or descriptor)</span>
+                <input
+                  className={`${input} mt-1 font-mono`}
+                  placeholder="ORCLPDB1"
+                  value={form.database}
+                  onChange={(e) => set("database", e.target.value)}
+                />
+              </label>
+              <div className="rounded-lg bg-white/5 px-2.5 py-2 text-[11px] leading-snug text-slate-500">
+                Encryption is negotiated by Oracle Net. For TCPS or wallet connections, paste a full{" "}
+                <span className="font-mono">(DESCRIPTION=…)</span> string instead of a service name.
+              </div>
+            </>
+          ) : (
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block text-xs text-slate-400">
+                Database <span className="text-slate-600">(optional — pick after connecting)</span>
+                <input
+                  className={`${input} mt-1 font-mono`}
+                  placeholder="postgres"
+                  value={form.database}
+                  onChange={(e) => set("database", e.target.value)}
+                />
+              </label>
+              <label className="block text-xs text-slate-400">
+                SSL mode
+                <select className={`${input} mt-1`} value={form.sslmode} onChange={(e) => set("sslmode", e.target.value as SslMode)}>
+                  <option value="prefer">prefer</option>
+                  <option value="disable">disable</option>
+                  <option value="require">require</option>
+                </select>
+              </label>
+            </div>
+          )}
           {msg && <div className="rounded-lg bg-white/5 px-2.5 py-2 font-mono text-[11px] text-slate-300">{msg}</div>}
         </div>
         <div className="flex gap-2 border-t border-edge p-3">

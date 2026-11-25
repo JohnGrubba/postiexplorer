@@ -1,12 +1,15 @@
 export type SslMode = "disable" | "prefer" | "require";
+export type DbEngine = "postgres" | "oracle";
 
 export interface ConnectionProfile {
   id: string;
   name: string;
+  engine: DbEngine;
   host: string;
   port: number;
   user: string;
   password: string;
+  /** PostgreSQL database name or Oracle service name. */
   database: string;
   sslmode: SslMode;
 }

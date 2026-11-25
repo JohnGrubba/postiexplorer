@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight, Download, FileCode, Pencil, Plus, RefreshCw,
 import { deleteRows, getColumns, getTableData, insertRow, updateRow } from "../lib/api";
 import { buildCsv, downloadTextFile } from "../lib/download";
 import { exportTableSql } from "../lib/dump";
-import type { ColumnEntry, TableDataResult } from "../types";
+import type { ColumnEntry, DbEngine, TableDataResult } from "../types";
 import { EXPORT_MAX_ROWS } from "../types";
 import DataGrid from "./DataGrid";
 import RowEditorDialog, { type EditorValues } from "./RowEditorDialog";
@@ -12,6 +12,7 @@ import CsvImportDialog from "./CsvImportDialog";
 interface Props {
   schema: string | null;
   table: string | null;
+  engine: DbEngine;
 }
 
 const PAGE_SIZES = [25, 50, 100, 250];
@@ -32,7 +33,7 @@ function sameValue(original: unknown, next: string | null): boolean {
   return String(original) === next;
 }
 
-export default function TableDataView({ schema, table }: Props) {
+export default function TableDataView({ schema, table, engine }: Props) {
   const [data, setData] = useState<TableDataResult | null>(null);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(50);
@@ -370,14 +371,16 @@ export default function TableDataView({ schema, table }: Props) {
         >
           <Download size={13} /> {exporting ? "Exporting…" : "CSV"}
         </button>
-        <button
-          onClick={() => void handleExportSql()}
-          disabled={!data || exporting}
-          title="Export table DDL + INSERTs as .sql"
-          className={btn}
-        >
-          <FileCode size={13} /> SQL
-        </button>
+        {engine !== "oracle" && (
+          <button
+            onClick={() => void handleExportSql()}
+            disabled={!data || exporting}
+            title="Export table DDL + INSERTs as .sql"
+            className={btn}
+          >
+            <FileCode size={13} /> SQL
+          </button>
+        )}
         <button
           onClick={() => void openImport()}
           disabled={!editable || !canInsert}

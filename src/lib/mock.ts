@@ -17,20 +17,27 @@ import type {
   TableEntry,
   TablePrivileges,
   TestConnectionResult,
+  DbEngine,
 } from "../types";
 import { splitStatements, isEmptyStatement } from "./sqlsplit";
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 let currentDb = "demo_db";
+let currentEngine: DbEngine = "postgres";
 
 export function setDatabase(db: string) {
   currentDb = db;
 }
 
+export function setEngine(engine: DbEngine) {
+  currentEngine = engine;
+}
+
 export const MOCK_PROFILE: ConnectionProfile = {
   id: "demo",
   name: "Local Demo",
+  engine: "postgres",
   host: "localhost",
   port: 5432,
   user: "postgres",
@@ -82,6 +89,56 @@ const MOCK_COLUMNS: Record<string, ColumnEntry[]> = {
 
 function columnsFor(table: string): ColumnEntry[] {
   return MOCK_COLUMNS[table] ?? MOCK_COLUMNS["users"];
+}
+
+/** Present the demo dataset with Oracle-ish types in Oracle preview mode. */
+function oracleType(t: string): string {
+  switch (t.toLowerCase()) {
+    case "uuid":
+      return "VARCHAR2(36)";
+    case "text":
+      return "VARCHAR2(255)";
+    case "bigint":
+      return "NUMBER(19)";
+    case "integer":
+      return "NUMBER(10)";
+    case "smallint":
+      return "NUMBER(5)";
+    case "boolean":
+      return "NUMBER(1)";
+    case "numeric":
+      return "NUMBER";
+    case "timestamptz":
+      return "TIMESTAMP WITH TIME ZONE";
+    case "timestamp":
+      return "TIMESTAMP";
+    case "date":
+      return "DATE";
+    case "json":
+    case "jsonb":
+      return "CLOB";
+    default:
+      return t.toUpperCase();
+  }
+}
+
+function columnsForEngine(table: string): ColumnEntry[] {
+  const cols = columnsFor(table);
+  if (currentEngine !== "oracle") return cols;
+  return cols.map((c) => ({
+    ...c,
+    data_type: oracleType(c.data_type),
+    default_value:
+      c.default_value === "gen_random_uuid()"
+        ? "SYS_GUID()"
+        : c.default_value === "now()"
+          ? "SYSTIMESTAMP"
+          : c.default_value === "true"
+            ? "1"
+            : c.default_value === "false"
+              ? "0"
+              : c.default_value,
+  }));
 }
 
 function ctidFor(index: number): string {
@@ -155,12 +212,19 @@ const MOCK_MEMBERSHIPS: Map<string, Set<string>> = new Map();
 MOCK_MEMBERSHIPS.set("px_readonly", new Set(["analytics_reader"]));
 
 export const mock = {
-  async testConnection(_p: ConnectionProfile): Promise<TestConnectionResult> {
+  async testConnection(p: ConnectionProfile): Promise<TestConnectionResult> {
     await delay(350);
-    return { ok: true, latency_ms: 18, version: "PostgreSQL 16.4 (mock)" };
+    return {
+      ok: true,
+      latency_ms: 18,
+      version: p.engine === "oracle" ? "Oracle Database 19c (mock)" : "PostgreSQL 16.4 (mock)",
+    };
   },
   async listDatabases(): Promise<DatabaseEntry[]> {
     await delay(200);
+    if (currentEngine === "oracle") {
+      return [{ name: currentDb || "ORCLPDB1", size_pretty: "1.2 GB", owner: "SYSTEM", can_connect: true }];
+    }
     return [
       { name: "demo_db", size_pretty: "42 MB", owner: "postgres", can_connect: true },
       { name: "analytics", size_pretty: "128 MB", owner: "postgres", can_connect: true },
@@ -169,6 +233,13 @@ export const mock = {
   },
   async listSchemas(): Promise<SchemaEntry[]> {
     await delay(150);
+    if (currentEngine === "oracle") {
+      return [
+        { name: "SCOTT", table_count: 4, can_usage: true, can_create: true },
+        { name: "HR", table_count: 2, can_usage: true, can_create: true },
+        { name: "SYSTEM", table_count: 1, can_usage: true, can_create: true },
+      ];
+    }
     return [
       { name: "public", table_count: 3, can_usage: true, can_create: true },
       { name: "auth", table_count: 2, can_usage: true, can_create: true },
@@ -177,6 +248,21 @@ export const mock = {
   },
   async listTables(schema: string): Promise<TableEntry[]> {
     await delay(150);
+    if (currentEngine === "oracle") {
+      if (schema === "SCOTT")
+        return [
+          { schema, name: "users", kind: "table", rows_estimate: 12480, size_pretty: "4.2 MB", can_select: true },
+          { schema, name: "orders", kind: "table", rows_estimate: 88410, size_pretty: "18.6 MB", can_select: true },
+          { schema, name: "products", kind: "table", rows_estimate: 320, size_pretty: "256 kB", can_select: true },
+          { schema, name: "order_summary", kind: "view", rows_estimate: 0, size_pretty: "—", can_select: true },
+        ];
+      if (schema === "HR")
+        return [
+          { schema, name: "sessions", kind: "table", rows_estimate: 2100, size_pretty: "1.1 MB", can_select: true },
+          { schema, name: "api_keys", kind: "table", rows_estimate: 84, size_pretty: "64 kB", can_select: true },
+        ];
+      return [{ schema, name: "invoices", kind: "table", rows_estimate: 5120, size_pretty: "2.4 MB", can_select: true }];
+    }
     if (schema === "public")
       return [
         { schema, name: "users", kind: "table", rows_estimate: 12480, size_pretty: "4.2 MB", can_select: true },
@@ -193,7 +279,7 @@ export const mock = {
   },
   async getColumns(_schema: string, table: string): Promise<ColumnEntry[]> {
     await delay(120);
-    return MOCK_COLUMNS[table] ?? MOCK_COLUMNS["users"];
+    return columnsForEngine(table);
   },
   async getTableData(
     _schema: string,
@@ -204,7 +290,7 @@ export const mock = {
     orderDir?: string,
   ): Promise<TableDataResult> {
     await delay(180);
-    const cols = columnsFor(table);
+    const cols = columnsForEngine(table);
     const names = cols.map((c) => c.name);
     const types = cols.map((c) => c.data_type);
     const editable = !VIEW_TABLES.has(table);
@@ -276,7 +362,7 @@ export const mock = {
     if (columns.length === 0) throw new Error("no columns provided");
     if (rows.length === 0) throw new Error("no rows provided");
     if (rows.length > 1000) throw new Error("too many rows per batch (max 1000 — split the import)");
-    const cols = columnsFor(table);
+    const cols = columnsForEngine(table);
     const store = (MOCK_ROWS[table] ??= []);
     for (const r of rows) {
       if (r.length !== columns.length) throw new Error(`row has ${r.length} values, expected ${columns.length}`);
@@ -297,45 +383,49 @@ export const mock = {
   },
   async getServerInfo(): Promise<ServerInfo> {
     await delay(150);
+    const oracle = currentEngine === "oracle";
     return {
-      version: "PostgreSQL 16.4 on x86_64 (mock)",
+      version: oracle ? "Oracle Database 19c (mock)" : "PostgreSQL 16.4 on x86_64 (mock)",
       uptime: "3 days 04:12",
       database: currentDb,
-      size_pretty: "42 MB",
+      size_pretty: oracle ? "1.2 GB" : "42 MB",
       table_count: 6,
       connection_count: 7,
-      max_connections: 100,
+      max_connections: oracle ? 300 : 100,
     };
   },
   async getErModel(): Promise<ErModel> {
     await delay(250);
+    const schemaName = (s: string) =>
+      currentEngine === "oracle" ? ({ public: "SCOTT", auth: "HR", billing: "SYSTEM" }[s] ?? s) : s;
+    const cols = (table: string) => columnsForEngine(table);
     const tables: ErModel["tables"] = [
-      { schema: "public", name: "users", kind: "table", rows_estimate: 12480, size_pretty: "4.2 MB", columns: MOCK_COLUMNS["users"] },
-      { schema: "public", name: "orders", kind: "table", rows_estimate: 88410, size_pretty: "18.6 MB", columns: MOCK_COLUMNS["orders"] },
-      { schema: "public", name: "products", kind: "table", rows_estimate: 320, size_pretty: "256 kB", columns: MOCK_COLUMNS["products"] },
-      { schema: "public", name: "order_summary", kind: "view", rows_estimate: 0, size_pretty: "—", columns: MOCK_COLUMNS["order_summary"] },
-      { schema: "auth", name: "sessions", kind: "table", rows_estimate: 2100, size_pretty: "1.1 MB", columns: MOCK_COLUMNS["sessions"] },
-      { schema: "auth", name: "api_keys", kind: "table", rows_estimate: 84, size_pretty: "64 kB", columns: MOCK_COLUMNS["api_keys"] },
-      { schema: "billing", name: "invoices", kind: "table", rows_estimate: 5120, size_pretty: "2.4 MB", columns: MOCK_COLUMNS["invoices"] },
+      { schema: schemaName("public"), name: "users", kind: "table", rows_estimate: 12480, size_pretty: "4.2 MB", columns: cols("users") },
+      { schema: schemaName("public"), name: "orders", kind: "table", rows_estimate: 88410, size_pretty: "18.6 MB", columns: cols("orders") },
+      { schema: schemaName("public"), name: "products", kind: "table", rows_estimate: 320, size_pretty: "256 kB", columns: cols("products") },
+      { schema: schemaName("public"), name: "order_summary", kind: "view", rows_estimate: 0, size_pretty: "—", columns: cols("order_summary") },
+      { schema: schemaName("auth"), name: "sessions", kind: "table", rows_estimate: 2100, size_pretty: "1.1 MB", columns: cols("sessions") },
+      { schema: schemaName("auth"), name: "api_keys", kind: "table", rows_estimate: 84, size_pretty: "64 kB", columns: cols("api_keys") },
+      { schema: schemaName("billing"), name: "invoices", kind: "table", rows_estimate: 5120, size_pretty: "2.4 MB", columns: cols("invoices") },
     ];
     return {
       tables,
       relations: [
         {
           constraint_name: "orders_user_id_fkey",
-          source_schema: "public",
+          source_schema: schemaName("public"),
           source_table: "orders",
           source_column: "user_id",
-          target_schema: "public",
+          target_schema: schemaName("public"),
           target_table: "users",
           target_column: "id",
         },
         {
           constraint_name: "sessions_user_id_fkey",
-          source_schema: "auth",
+          source_schema: schemaName("auth"),
           source_table: "sessions",
           source_column: "user_id",
-          target_schema: "public",
+          target_schema: schemaName("public"),
           target_table: "users",
           target_column: "id",
         },
@@ -345,7 +435,7 @@ export const mock = {
   async insertRow(_schema: string, table: string, values: Record<string, unknown>): Promise<number> {
     await delay(120);
     if (VIEW_TABLES.has(table)) throw new Error("this view is read-only");
-    const cols = columnsFor(table);
+    const cols = columnsForEngine(table);
     if (!MOCK_ROWS[table]) MOCK_ROWS[table] = [];
     MOCK_ROWS[table].push(
       cols.map((c) => (c.name in values ? (values[c.name] as unknown) : c.default_value != null ? mockDefault(c) : null)),
@@ -366,7 +456,7 @@ export const mock = {
     const idx = ctidToIndex(ctid);
     const row = store[idx];
     if (!row) throw new Error("row no longer exists (it may have been updated or deleted) — please refresh");
-    const cols = columnsFor(table);
+    const cols = columnsForEngine(table);
     for (const [k, v] of Object.entries(patch)) {
       const ci = cols.findIndex((c) => c.name === k);
       if (ci < 0) throw new Error(`unknown column: ${k}`);
@@ -398,7 +488,7 @@ export const mock = {
     await delay(80);
     const editable = !VIEW_TABLES.has(table);
     return {
-      current_user: "postgres",
+      current_user: currentEngine === "oracle" ? "SYSTEM" : "postgres",
       is_superuser: true,
       is_owner: true,
       select: true,
@@ -414,7 +504,13 @@ export const mock = {
   },
   async getSchemaPrivileges(_schema: string): Promise<SchemaPrivileges> {
     await delay(80);
-    return { current_user: "postgres", is_superuser: true, is_owner: true, usage: true, create: true };
+    return {
+      current_user: currentEngine === "oracle" ? "SYSTEM" : "postgres",
+      is_superuser: true,
+      is_owner: true,
+      usage: true,
+      create: true,
+    };
   },
   async createTable(_schema: string, table: string, columns: NewColumnDef[]): Promise<number> {
     await delay(120);

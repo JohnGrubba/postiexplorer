@@ -16,13 +16,14 @@ import {
   Trash2,
 } from "lucide-react";
 import { createTable } from "../lib/api";
-import type { ConnectionProfile, DatabaseEntry, NewColumnDef, SchemaEntry, TableEntry } from "../types";
+import type { ConnectionProfile, DatabaseEntry, DbEngine, NewColumnDef, SchemaEntry, TableEntry } from "../types";
 import DumpDialog from "./DumpDialog";
 
 interface Props {
   profiles: ConnectionProfile[];
   active: ConnectionProfile | null;
   connected: boolean;
+  engine: DbEngine;
   databases: DatabaseEntry[];
   currentDb: string | null;
   switchingDb: boolean;
@@ -40,7 +41,7 @@ interface Props {
   onRefresh: () => void;
 }
 
-const COMMON_TYPES = [
+const PG_TYPES = [
   "TEXT",
   "VARCHAR(255)",
   "INTEGER",
@@ -52,6 +53,22 @@ const COMMON_TYPES = [
   "JSONB",
   "TIMESTAMPTZ",
   "DATE",
+];
+
+const ORACLE_TYPES = [
+  "VARCHAR2(255)",
+  "NVARCHAR2(255)",
+  "CHAR(1)",
+  "NUMBER",
+  "NUMBER(10)",
+  "NUMBER(19)",
+  "NUMBER(10,2)",
+  "DATE",
+  "TIMESTAMP",
+  "TIMESTAMP WITH TIME ZONE",
+  "CLOB",
+  "BLOB",
+  "RAW(16)",
 ];
 
 export default function Sidebar(props: Props) {
@@ -107,6 +124,9 @@ export default function Sidebar(props: Props) {
               <div className="mt-1 truncate font-mono text-[11px] text-slate-400">
                 {p.user}@{p.host}:{p.port}/{p.database}
               </div>
+              <div className="mt-1 text-[10px] uppercase tracking-wider text-slate-500">
+                {p.engine === "oracle" ? "Oracle" : "PostgreSQL"}
+              </div>
               <button
                 onClick={() => props.onEdit(p)}
                 className="mt-2 h-7 w-full rounded-lg bg-white/5 text-xs text-slate-200 hover:bg-white/10"
@@ -122,7 +142,17 @@ export default function Sidebar(props: Props) {
       ) : (
         <>
           <div className="shrink-0 space-y-2 border-b border-edge p-2.5">
-            {props.connected && props.databases.length > 0 && (
+            {props.connected && props.engine === "oracle" && (
+              <div className="block">
+                <span className="mb-1 flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                  <DatabaseZap size={12} className="text-neon" /> Service
+                </span>
+                <div className="flex h-8 w-full items-center truncate rounded-lg border border-neon/30 bg-void px-2 font-mono text-[13px] font-medium text-white">
+                  {props.currentDb ?? "—"}
+                </div>
+              </div>
+            )}
+            {props.connected && props.engine !== "oracle" && props.databases.length > 0 && (
               <label className="block">
                 <span className="mb-1 flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                   <DatabaseZap size={12} className="text-neon" /> Database
@@ -159,15 +189,17 @@ export default function Sidebar(props: Props) {
               <RefreshCw size={12} className={props.loadingTree ? "animate-spin" : ""} />
               {props.loadingTree ? "Loading…" : "Refresh schema"}
             </button>
-            <button
-              onClick={() => setShowDump(true)}
-              disabled={!props.connected || !props.currentDb}
-              title="Export / restore this database as .sql"
-              className="flex h-7 w-full items-center justify-center gap-1.5 rounded-lg border border-edge bg-white/[0.03] text-xs text-slate-300 hover:bg-white/[0.07] disabled:opacity-40"
-            >
-              <DatabaseBackup size={12} />
-              Dump / Restore
-            </button>
+            {props.engine !== "oracle" && (
+              <button
+                onClick={() => setShowDump(true)}
+                disabled={!props.connected || !props.currentDb}
+                title="Export / restore this database as .sql"
+                className="flex h-7 w-full items-center justify-center gap-1.5 rounded-lg border border-edge bg-white/[0.03] text-xs text-slate-300 hover:bg-white/[0.07] disabled:opacity-40"
+              >
+                <DatabaseBackup size={12} />
+                Dump / Restore
+              </button>
+            )}
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
@@ -250,6 +282,7 @@ export default function Sidebar(props: Props) {
       {createSchema && (
         <CreateTableDialog
           schema={createSchema}
+          engine={props.engine}
           onClose={() => setCreateSchema(null)}
           onCreated={() => {
             setCreateSchema(null);
@@ -264,12 +297,31 @@ export default function Sidebar(props: Props) {
   );
 }
 
-function CreateTableDialog({ schema, onClose, onCreated }: { schema: string; onClose: () => void; onCreated: () => void }) {
+function CreateTableDialog({
+  schema,
+  engine,
+  onClose,
+  onCreated,
+}: {
+  schema: string;
+  engine: DbEngine;
+  onClose: () => void;
+  onCreated: () => void;
+}) {
+  const commonTypes = engine === "oracle" ? ORACLE_TYPES : PG_TYPES;
   const [table, setTable] = useState("");
-  const [cols, setCols] = useState<Array<{ name: string; type: string; nullable: boolean; def: string; pk: boolean }>>([
-    { name: "id", type: "UUID", nullable: false, def: "gen_random_uuid()", pk: true },
-    { name: "created_at", type: "TIMESTAMPTZ", nullable: false, def: "now()", pk: false },
-  ]);
+  const [cols, setCols] = useState<Array<{ name: string; type: string; nullable: boolean; def: string; pk: boolean }>>(
+    () =>
+      engine === "oracle"
+        ? [
+            { name: "id", type: "NUMBER(19)", nullable: false, def: "", pk: true },
+            { name: "created_at", type: "TIMESTAMP", nullable: false, def: "SYSTIMESTAMP", pk: false },
+          ]
+        : [
+            { name: "id", type: "UUID", nullable: false, def: "gen_random_uuid()", pk: true },
+            { name: "created_at", type: "TIMESTAMPTZ", nullable: false, def: "now()", pk: false },
+          ],
+  );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -383,12 +435,17 @@ function CreateTableDialog({ schema, onClose, onCreated }: { schema: string; onC
               </div>
             ))}
             <datalist id="px-create-types">
-              {COMMON_TYPES.map((t) => (
+              {commonTypes.map((t) => (
                 <option key={t} value={t} />
               ))}
             </datalist>
             <button
-              onClick={() => setCols((c) => [...c, { name: "", type: "TEXT", nullable: true, def: "", pk: false }])}
+              onClick={() =>
+                setCols((c) => [
+                  ...c,
+                  { name: "", type: engine === "oracle" ? "VARCHAR2(255)" : "TEXT", nullable: true, def: "", pk: false },
+                ])
+              }
               className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-edge text-xs text-slate-400 hover:bg-white/5 hover:text-slate-200"
             >
               <Plus size={13} /> Add column

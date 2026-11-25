@@ -18,7 +18,7 @@ import type {
   TablePrivileges,
   TestConnectionResult,
 } from "../types";
-import { mock, setDatabase as setMockDatabase } from "./mock";
+import { mock, setDatabase as setMockDatabase, setEngine as setMockEngine } from "./mock";
 
 function isTauri(): boolean {
   if (typeof window === "undefined") return false;
@@ -42,8 +42,10 @@ export function getConnectionId() {
 }
 
 /** Empty `database` means "decide after connecting" — use the `postgres`
- *  maintenance DB for the initial connection. Applies to both Tauri and mock. */
+ *  maintenance DB for the initial connection. Oracle always needs a service
+ *  name, so it is passed through unchanged. Applies to both Tauri and mock. */
 function effectiveProfile(profile: ConnectionProfile): ConnectionProfile {
+  if (profile.engine === "oracle") return profile;
   if (profile.database.trim() !== "") return profile;
   return { ...profile, database: "postgres" };
 }
@@ -56,7 +58,11 @@ export async function testConnection(profile: ConnectionProfile): Promise<TestCo
 
 export async function connect(profile: ConnectionProfile): Promise<string> {
   const eff = effectiveProfile(profile);
+  if (eff.engine === "oracle" && eff.database.trim() === "") {
+    throw new Error("Oracle service name is required — enter the service (e.g. ORCLPDB1) in the Database field.");
+  }
   if (!isTauri()) {
+    setMockEngine(eff.engine);
     setMockDatabase(eff.database);
     connectionId = "mock-connection";
     return connectionId;

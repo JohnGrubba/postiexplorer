@@ -1,7 +1,12 @@
 use serde::{Deserialize, Serialize};
 
+fn default_engine() -> String {
+    "postgres".to_string()
+}
+
 /// Connection profile from the frontend. `id`/`name` are for UI bookkeeping,
-/// `sslmode` is validated and reserved for the TLS upgrade (see db.rs).
+/// `engine` selects the driver (`postgres` | `oracle`), and `sslmode` is
+/// validated and reserved for the PostgreSQL TLS upgrade (see db.rs).
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConnectionProfile {
@@ -11,8 +16,11 @@ pub struct ConnectionProfile {
     pub port: u16,
     pub user: String,
     pub password: String,
+    /// PostgreSQL database or Oracle service name (empty = picker for PG).
     pub database: String,
     pub sslmode: String,
+    #[serde(default = "default_engine")]
+    pub engine: String,
 }
 
 #[derive(Debug, Serialize)]

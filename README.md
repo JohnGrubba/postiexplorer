@@ -1,7 +1,7 @@
 <div align="center">
   <img src="src-tauri/icons/icon.png" width="96" alt="PostiExplorer logo" />
   <h1>PostiExplorer</h1>
-  <p>Modern single-binary PostgreSQL explorer — Tauri v2 (Rust) + React + TypeScript + Tailwind.</p>
+  <p>Modern single-binary PostgreSQL &amp; Oracle explorer — Tauri v2 (Rust) + React + TypeScript + Tailwind.</p>
   <p>
     <a href="https://johngrubba.github.io/postiexplorer/"><strong>🌐 Website & downloads</strong></a> ·
     <a href="https://github.com/JohnGrubba/postiexplorer/releases/latest">latest release</a>
@@ -11,6 +11,7 @@
     <a href="https://github.com/JohnGrubba/postiexplorer/blob/main/LICENSE"><img src="https://img.shields.io/github/license/JohnGrubba/postiexplorer" alt="license: MIT" /></a>
     <img src="https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-8b5cf6" alt="platforms" />
     <img src="https://img.shields.io/badge/postgres-16+-22d3ee" alt="postgres 16+" />
+    <img src="https://img.shields.io/badge/oracle-12c%2B-f97316" alt="oracle 12c+" />
   </p>
 </div>
 
@@ -53,6 +54,8 @@ Or build locally — see [BUILD.md](BUILD.md).
 ![structure editing](screenshots/app-13-structure.png)
 ![database picker](screenshots/app-09-db-picker.png)
 ![SQL editor](screenshots/app-03-query.png)
+![Oracle connection](screenshots/app-14-oracle.png)
+![Oracle connection profile](screenshots/app-15-oracle-connection.png)
 
 ## Features
 
@@ -60,20 +63,20 @@ Or build locally — see [BUILD.md](BUILD.md).
 
 | Area | What you get |
 | ---- | ------------ |
-| **Connections** | Profiles (host, port, user, **optional database**, sslmode) persisted to `localStorage` (`src/lib/profiles.ts`), managed in the sidebar's Connections tab; demo `Localhost` profile seeded on first run; test-connection with latency + server version; detailed errors with SQLSTATE codes (e.g. `28P01`, `3D000`), never bare `db error` |
-| **Database picker** | Leave the database empty to land on the `postgres` maintenance DB (`effectiveProfile` in `api.ts` + `conn_string` in `db.rs`), then switch databases from the sidebar without reconnecting manually (old connection id is closed, tree is refreshed); databases without `CONNECT` are shown disabled with `(no CONNECT)` |
-| **Explorer** | Schemas / tables / views / matviews / foreign tables with table filter, row estimates, sizes, and refresh; per-schema `+` button opens a create-table dialog (gated by `can_create`); lock icons + disabled rows for missing `USAGE` / `SELECT`; per-schema failure never wipes the whole tree |
-| **Data** | Paginated grid (25 / 50 / 100 / 250 per page, server-side `LIMIT`/`OFFSET`), 3-state click-to-sort, totals + timing; checkbox multi-select with bulk delete (server cap: max 1000 ctids); insert / edit / delete via `RowEditorDialog` with `NULL` / `DEFAULT` / `Value` modes per column, JSON validation and bool dropdowns (ctid-addressed, works even without PKs; views/matviews are read-only with a badge); stale ctid after `UPDATE` fails with "row no longer exists — please refresh" (expected); empty tables report columns so Add works; buttons gated up-front by `can_insert` / `can_update` / `can_delete` (`limited privileges` pill) |
-| **Structure (DDL)** | Columns, types, nullable, defaults, PK badges **plus full editing**: create table (sidebar dialog, single-column PK inlined / composite PK as table constraint), add column, rename column, alter type (`USING col::type`), set/drop `NOT NULL`, set/drop `DEFAULT`, drop column, drop table — all privilege-gated (`can_alter` / `can_drop`, views read-only); identifiers always double-quoted via `quote_ident`; type/default expressions validated (no `;`, NUL, comments or quotes in types; no statement chaining in defaults; 63-char table / 100-column limits) |
-| **Privileges** | `get_table_privileges` / `get_schema_privileges` (owner via role membership, superuser flag, `SELECT`/`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`/`REFERENCES`/`TRIGGER`, `can_alter`/`can_drop`, `USAGE`/`CREATE`) surface as `editable` badges in Structure, `read-only` / `limited privileges` pills in Data, and disabled sidebar / dialog buttons — writes still fail server-side for bypass attempts (covered by a dedicated readonly-role live test) |
-| **ER Model** | Interactive diagram of all user tables + FK edges on a GPU-composited canvas edge layer (devicePixelRatio-crisp, geometric hit-testing): pan/zoom (25–220%), drag-to-arrange, fit-to-view, 4 auto-layouts (Auto `related` / Grid / By schema / Hub & spokes) with relayout, search across tables **and** columns, schema filter chips, click-to-isolate with dimming, click-to-copy table/column names, `+N more — show all` in compact mode, viewport culling + memoized nodes for large diagrams, SVG export + Mermaid copy (native save dialog on desktop) |
+| **Connections** | Profiles (engine, host, port, user, password, database/service, sslmode) persisted to `localStorage` (`src/lib/profiles.ts`), managed in the sidebar's Connections tab; choose **PostgreSQL** or **Oracle** per profile; demo `Localhost` PostgreSQL profile seeded on first run; test-connection with latency + server version; detailed errors with SQLSTATE codes for PostgreSQL (e.g. `28P01`, `3D000`) and `ORA-xxxxx` codes for Oracle — never bare `db error` |
+| **Database picker** | PostgreSQL: leave the database empty to land on the `postgres` maintenance DB (`effectiveProfile` in `api.ts` + `conn_string` in `db.rs`), then switch databases from the sidebar without reconnecting manually (old connection id is closed, tree is refreshed); databases without `CONNECT` are shown disabled with `(no CONNECT)`. Oracle: a profile is bound to one service; the sidebar shows the connected **Service** instead of a picker |
+| **Explorer** | Schemas / tables / views / matviews / foreign tables with table filter, row estimates, sizes, and refresh; per-schema `+` button opens a create-table dialog (gated by `can_create`); lock icons + disabled rows for missing `USAGE` / `SELECT`; per-schema failure never wipes the whole tree. Oracle schemas are user schemas (`ALL_USERS`), tables/views/mviews come from `ALL_TABLES` / `ALL_VIEWS` / `ALL_MVIEWS` |
+| **Data** | Paginated grid (25 / 50 / 100 / 250 per page, server-side `LIMIT`/`OFFSET` for PostgreSQL, `OFFSET … FETCH NEXT` for Oracle), 3-state click-to-sort, totals + timing; checkbox multi-select with bulk delete (server cap: max 1000 rows); insert / edit / delete via `RowEditorDialog` with `NULL` / `DEFAULT` / `Value` modes per column, JSON validation and bool dropdowns (PostgreSQL addresses rows by **ctid**, Oracle by **ROWID** — both work without a PK; views/matviews are read-only with a badge); stale row id after `UPDATE` fails with "row no longer exists — please refresh" (expected); empty tables report columns so Add works; buttons gated up-front by `can_insert` / `can_update` / `can_delete` (`limited privileges` pill) |
+| **Structure (DDL)** | Columns, types, nullable, defaults, PK badges **plus full editing**: create table (sidebar dialog, single-column PK inlined / composite PK as table constraint), add column, rename column, alter type (PostgreSQL `USING col::type`, Oracle `MODIFY`), set/drop `NOT NULL` (Oracle `NULL`/`NOT NULL`), set/drop `DEFAULT` (Oracle uses `DEFAULT NULL`), drop column, drop table — all privilege-gated (`can_alter` / `can_drop`, views read-only); identifiers always double-quoted; type/default expressions validated (no `;`, NUL, comments or quotes in types; no statement chaining in defaults; PostgreSQL 63-char / Oracle 128-char table limits, 100-column cap) |
+| **Privileges** | `get_table_privileges` / `get_schema_privileges` surface as `editable` badges in Structure, `read-only` / `limited privileges` pills in Data, and disabled sidebar / dialog buttons — writes still fail server-side for bypass attempts (covered by a dedicated readonly-role live test on PostgreSQL). PostgreSQL checks catalog + role membership; Oracle checks `ALL_TAB_PRIVS`, `SESSION_ROLES`, `SESSION_PRIVS` and `SYS_CONTEXT('USERENV','ISDBA')` |
+| **ER Model** | Interactive diagram of all user tables + FK edges on a GPU-composited canvas edge layer (devicePixelRatio-crisp, geometric hit-testing): pan/zoom (25–220%), drag-to-arrange, fit-to-view, 4 auto-layouts (Auto `related` / Grid / By schema / Hub & spokes) with relayout, search across tables **and** columns, schema filter chips, click-to-isolate with dimming, click-to-copy table/column names, `+N more — show all` in compact mode, viewport culling + memoized nodes for large diagrams, SVG export + Mermaid copy (native save dialog on desktop); Oracle reads `ALL_CONSTRAINTS` / `ALL_CONS_COLUMNS` |
 | **ER detail toggles** | 9 toggles persisted to `localStorage`: relations-only (keys-only compact mode) · column types · nullability dots · defaults · row counts · views · isolated tables · relation labels (auto-throttled past 150 edges, hidden below 0.45× zoom) · schema colours |
-| **Query** | SQL editor (Ctrl/Cmd+Enter) with **multi-statement batches** (`;`-separated, quote/comment/dollar-quote aware splitter in `db.rs`, max 100 statements, autocommit like psql, failures report `statement N failed` with SQLSTATE): per-statement result tabs (`#N COMMAND · rows`), total + per-statement timing; results grid with type badges, per-profile+database persisted SQL/history/batch (`localStorage`, debounced, each result capped at 200 rows × 10 statements); 20-entry deduped history with clear + click-to-rerun; selection-following starter `SELECT * … LIMIT 100` until first edit/run; timing + row count + command + `rows affected` notice for writes; CSV export with BOM for Excel (native Save dialog via `@tauri-apps/plugin-dialog` + `plugin-fs` on desktop, anchor download in browser) |
-| **Import / export** | Table **CSV export** (paged `getTableData`, up to 50k rows, BOM CSV + native save) and **CSV import** (`CsvImportDialog`: file picker or paste, RFC-4180 parser in `src/lib/csv.ts`, header-name or positional mapping, `Empty → NULL` toggle, preview, chunked `importRows` in 500-row batches): multi-row `INSERT` in `db.rs` (quoted identifiers, literal values so payloads land as data, 1000 rows / ~10 MB per batch); query-result CSV export as before |
-| **SQL dump / restore** | Logical **`.sql` dump + restore**: per-table DDL from the catalog (`get_table_ddl` — server-formatted types via `format_type`, `NOT NULL`/`DEFAULT`, PK/FK/UNIQUE/CHECK as `ALTER … ADD CONSTRAINT`, plain indexes via `pg_get_indexdef`, views as `CREATE OR REPLACE VIEW`, matviews `WITH NO DATA`, foreign tables noted-skipped) plus multi-row `INSERT`s (500 rows each, `BEGIN;`/`COMMIT;`, parents-first via ER FK topology, views last, 50k rows/table cap) in `src/lib/dump.ts`; **Export** per-database (`Dump / Restore` in the sidebar with object checklist incl. per-schema toggles + select-all/unselect-all and schema/data switches) and per-table (`SQL` button in Data tab); **Restore** chunked through `execute_sql_batch` (≤100 statements/batch, global `statement N failed` indexes) with progress; `.sql` files also open directly in the Query editor |
-| **Server** | Version, database size, table count, connections (`n / max`), uptime cards; notes that extensions / vacuum / replication / locks panels are stubbed for the next milestone |
-| **Roles / users** | Role manager in the **Roles** tab (PostgreSQL has no separate users — every login is a `LOGIN` role): searchable list with attribute badges (`SUPERUSER`, `LOGIN`/`NOLOGIN` group marker, `CREATEDB`, `CREATEROLE`, `REPLICATION`, `NOINHERIT`, connection limit, expiry, grant counts, `you` marker); create / edit (password with show toggle, all attributes, connection limit, `VALID UNTIL`, empty clears expiry via `infinity`) / drop with confirm (own-role guard, server dependency errors surfaced); membership editor (member-of list with revoke, make-member-of grant, members display); read-only with a pill for non-superusers, writes gated server-side; names quoted via `quote_ident`, passwords/expiry as quoted literals (any content except NUL); mock dataset for web preview |
-| **Web preview vs desktop** | `isTauri()` checks **both** `__TAURI__` and `__TAURI_INTERNALS__`; browser (`npm run dev`) uses `src/lib/mock.ts` demo dataset (`demo_db` / `analytics` / `postgres`; `public` / `auth` / `billing`; incl. `order_summary` view), header shows `web preview · mock data`; desktop (`npm run tauri dev`) calls the Rust backend, header shows `desktop · live backend` |
+| **Query** | SQL editor (Ctrl/Cmd+Enter) with **multi-statement batches** (max 100 statements, autocommit semantics, failures report `statement N failed`): PostgreSQL uses a quote/comment/dollar-quote-aware splitter; Oracle uses an Oracle-aware splitter that keeps `DECLARE`/`BEGIN … END;` blocks intact and accepts SQL*Plus `/` terminators for stored procedures. Per-statement result tabs (`#N COMMAND · rows`), total + per-statement timing; results grid with type badges, per-profile+database persisted SQL/history/batch (`localStorage`, debounced, each result capped at 200 rows × 10 statements); 20-entry deduped history with clear + click-to-rerun; selection-following starter (`LIMIT 100` on PostgreSQL, `FETCH FIRST 100 ROWS ONLY` on Oracle) until first edit/run; timing + row count + command + `rows affected` notice for writes; CSV export with BOM for Excel (native Save dialog via `@tauri-apps/plugin-dialog` + `plugin-fs` on desktop, anchor download in browser) |
+| **Import / export** | Table **CSV export** (paged `getTableData`, up to 50k rows, BOM CSV + native save) and **CSV import** (`CsvImportDialog`: file picker or paste, RFC-4180 parser in `src/lib/csv.ts`, header-name or positional mapping, `Empty → NULL` toggle, preview, chunked `importRows` in 500-row batches): PostgreSQL uses one multi-row `INSERT`; Oracle executes one bound `INSERT` per row inside a single transaction (500-row batches, 1000-row cap). Query-result CSV export as before |
+| **SQL dump / restore (PostgreSQL)** | Logical **`.sql` dump + restore**: per-table DDL from the catalog (`get_table_ddl` — server-formatted types via `format_type`, `NOT NULL`/`DEFAULT`, PK/FK/UNIQUE/CHECK as `ALTER … ADD CONSTRAINT`, plain indexes via `pg_get_indexdef`, views as `CREATE OR REPLACE VIEW`, matviews `WITH NO DATA`, foreign tables noted-skipped) plus multi-row `INSERT`s (500 rows each, `BEGIN;`/`COMMIT;`, parents-first via ER FK topology, views last, 50k rows/table cap) in `src/lib/dump.ts`; **Export** per-database (`Dump / Restore` in the sidebar) and per-table (`SQL` button in Data tab); **Restore** chunked through `execute_sql_batch` with progress; `.sql` files also open directly in the Query editor. Hidden on Oracle connections (Oracle's `DBMS_METADATA` DDL is available through `get_table_ddl`, but logical restore is not implemented yet) |
+| **Server** | Version, database/service size, table count, connections (`n / max`), uptime cards; PostgreSQL uses `pg_*` functions; Oracle uses `PRODUCT_COMPONENT_VERSION`, `USER_SEGMENTS`, `USER_TABLES`, `V$SESSION`, `V$PARAMETER`, `V$INSTANCE` and degrades restricted values gracefully |
+| **Roles / users (PostgreSQL)** | Role manager in the **Roles** tab (PostgreSQL has no separate users — every login is a `LOGIN` role): searchable list with attribute badges (`SUPERUSER`, `LOGIN`/`NOLOGIN` group marker, `CREATEDB`, `CREATEROLE`, `REPLICATION`, `NOINHERIT`, connection limit, expiry, grant counts, `you` marker); create / edit (password with show toggle, all attributes, connection limit, `VALID UNTIL`, empty clears expiry via `infinity`) / drop with confirm (own-role guard, server dependency errors surfaced); membership editor (member-of list with revoke, make-member-of grant, members display); read-only with a pill for non-superusers, writes gated server-side; names quoted via `quote_ident`, passwords/expiry as quoted literals (any content except NUL); mock dataset for web preview. The Roles tab is hidden for Oracle connections |
+| **Web preview vs desktop** | `isTauri()` checks **both** `__TAURI__` and `__TAURI_INTERNALS__`; browser (`npm run dev`) uses `src/lib/mock.ts` demo dataset (PostgreSQL `demo_db` / `analytics` / `postgres`; Oracle-flavoured `SCOTT` / `HR` / `SYSTEM`, Oracle types and `Oracle Database 19c` banner when an Oracle profile is selected); header shows `web preview · mock data`; desktop (`npm run tauri dev`) calls the Rust backend, header shows `desktop · live backend` |
 
 ### ❌ Not yet implemented (roadmap)
 
@@ -83,7 +86,10 @@ Or build locally — see [BUILD.md](BUILD.md).
 | Triggers explorer | Planned |
 | Extensions manager | Planned |
 | EXPLAIN ANALYZE visualizer | Planned |
-| TLS (`sslmode=require`) | Accepted + validated, still connects via `NoTls` — see `TLS TODO` in `src-tauri/src/db.rs` |
+| TLS for PostgreSQL (`sslmode=require`) | Accepted + validated, still connects via `NoTls` — see `TLS TODO` in `src-tauri/src/db.rs` |
+| Oracle user/role management | Planned (Roles tab hidden for Oracle) |
+| Oracle logical dump / restore | Planned (PostgreSQL-only today) |
+| Oracle wallet / TCPS settings UI | Planned (pass a full `(DESCRIPTION=…)` connect string today) |
 
 Extension points for these already exist (`FutureModule` in `src/types.ts`;
 modular command layer in `src-tauri/src/db.rs` — 34 thin `#[tauri::command]`
@@ -91,18 +97,22 @@ wrappers in `src-tauri/src/main.rs` over `db.rs` operations).
 
 ## Architecture
 
-All PostgreSQL access lives in `src-tauri/src/db.rs` (`DbState` holds live
-`tokio_postgres::Client`s as `Arc<tokio::sync::Mutex<Client>>` keyed by UUID).
+All database access lives in `src-tauri/src/db.rs`. `DbState` holds live
+connections keyed by UUID as a `DbConnection` enum:
+`Postgres(Arc<tokio::sync::Mutex<tokio_postgres::Client>>)` or
+`Oracle(Arc<std::sync::Mutex<oracledb::Connection>>)`. Every `op_*` function
+dispatches on that enum; PostgreSQL calls stay async, Oracle calls run on
+`spawn_blocking` workers because the pure-Rust `oracledb` driver is blocking.
 Every Tauri command in `src-tauri/src/main.rs` is a thin wrapper — a new
 feature only needs:
 
-1. a new function in `db.rs` (`op_*`),
+1. a new function in `db.rs` (`op_*`, with PG and Oracle branches as needed),
 2. a new `#[tauri::command]` in `main.rs` (+ registration in `generate_handler!`),
 3. a frontend call in `src/lib/api.ts` (+ mock in `src/lib/mock.ts` for web preview),
 4. shared types in `src/types.ts` mirroring `src-tauri/src/models.rs`.
 
-Backend details: `pg_err` renders severity + SQLSTATE + message + detail/hint;
-`cell_to_json` maps `bool/int/float/numeric/text/uuid/json/bytea/date/time/ts`
+Backend details (PostgreSQL): `pg_err` renders severity + SQLSTATE + message +
+detail/hint; `cell_to_json` maps `bool/int/float/numeric/text/uuid/json/bytea/date/time/ts`
 to JSON; rows are ctid-addressed (`ctid::text AS "__postiexplorer_ctid"`,
 strict `(block,offset)` validation); `quote_ident` + `quote_literal` /
 `json_to_literal` keep DDL/DML/import injection-safe; `split_statements`
@@ -116,6 +126,24 @@ role management from `pg_roles` / `pg_auth_members` (`list_roles` carries
 `current_user` + `is_superuser` for gating; `CREATE/ALTER ROLE … WITH`
 built from fixed keywords with quoted names/literals; own-role drop guard);
 empty `profile.database` connects to the `postgres` maintenance DB.
+
+Backend details (Oracle): `oracledb` is Oracle's official **pure-Rust**
+driver — no Instant Client/OCI install, so the single-binary promise holds.
+`ora_err` renders `ORA-xxxxx` + message; `ora_connect` builds an Easy Connect
+string (`host:port/service`) unless the profile holds a full `(DESCRIPTION=…)`
+string; `ora_cell_to_json` maps strings/numbers/booleans/timestamps/intervals/
+JSON/RAW to JSON; rows are **ROWID**-addressed (`ROWIDTOCHAR(ROWID)` on read,
+`CHARTOROWID(:n)` on write); catalog queries use `ALL_*` / `USER_*` /
+`SESSION_*` views (`ALL_TABLES`, `ALL_VIEWS`, `ALL_MVIEWS`, `ALL_TAB_COLUMNS`,
+`ALL_CONSTRAINTS`, `ALL_CONS_COLUMNS`, `ALL_TAB_PRIVS`, `SESSION_ROLES`,
+`SESSION_PRIVS`); every value is bound (`:1`, `:2`, …) and identifiers are
+double-quoted via `ora_quote_ident`; reads use `OFFSET … FETCH NEXT`; writes
+commit explicitly (the driver has no autocommit flag); `importRows` runs one
+bound `INSERT` per row inside a single transaction; `get_table_ddl` uses
+`DBMS_METADATA.GET_DDL`; `split_statements_oracle` preserves anonymous
+PL/SQL blocks and supports SQL*Plus `/` terminators for stored procedures.
+Role management and logical dump/restore are PostgreSQL-only for now and are
+hidden in the Oracle UI.
 
 Frontend details: `src/lib/api.ts` (`isTauri` dual-check, `effectiveProfile`,
 `connectionId` handle, identical signatures for Tauri/mock) ·
@@ -150,6 +178,20 @@ persists). Reseed with `docker compose down -v && docker compose up -d`.
 Seed creates `demo_db` with `public.users` / `orders` / `products`, view
 `public.order_summary`, plus `auth.sessions` and `billing.invoices`.
 
+### Connecting to Oracle
+
+No extra client libraries are needed — Oracle support uses Oracle's official
+pure-Rust [`oracledb`](https://crates.io/crates/oracledb) driver (currently a
+beta release; Rust 1.89+). In **Connections → +**, switch **Engine** to
+**Oracle**, set host/port (default `1521`), user/password and the **Service**
+(e.g. `ORCLPDB1`). For TNS descriptors, TCPS or wallets, paste a full
+`(DESCRIPTION=…)` string into the Service field. Oracle 12c or later is
+required (`OFFSET … FETCH NEXT` and identity/default DDL are used). Oracle
+connections expose Explorer / Data / Structure / ER / Query / Server; the
+Roles tab and SQL dump/restore are PostgreSQL-only in this build. Oracle
+catalog/ROWID paths are unit-tested but should be exercised against your real
+Oracle instance (there is no Oracle container in this repo by design).
+
 ## Project layout
 
 ```
@@ -157,16 +199,16 @@ src/                  React frontend
   App.tsx             Profiles, connect/switch/disconnect, schema/table/tab state,
                       per-profile+db query persist key
   assets/logo.svg     App logo (header)
-  components/         Header, Sidebar (+ CreateTableDialog, Dump/Restore button
-                      → DumpDialog), DataGrid,
+  components/         Header, Sidebar (+ engine-aware CreateTableDialog,
+                      Dump/Restore button → DumpDialog), DataGrid,
                       TableDataView (+ CsvImportDialog for CSV import, CSV + SQL
                       export buttons), RowEditorDialog, StructureView (+ ColumnDialog),
                       ErDiagramView, QueryView (multi-statement tabs, Open .sql),
-                      InfoView, RolesView, ConnectionDialog, StatusBar
+                      InfoView, RolesView, ConnectionDialog (engine selector), StatusBar
   lib/api.ts          Tauri invoke wrapper + browser mock fallback (isTauri,
-                      effectiveProfile, connectionId)
-  lib/mock.ts         Demo dataset (used when Tauri IPC is absent)
-  lib/profiles.ts     localStorage persistence for connection profiles
+                      engine-aware effectiveProfile, connectionId)
+  lib/mock.ts         Demo dataset (PostgreSQL and Oracle-flavoured preview)
+  lib/profiles.ts     localStorage persistence + engine migration for old profiles
   lib/download.ts     Native save-dialog vs anchor download + BOM CSV builder
   lib/csv.ts          RFC-4180 parseCsv + mapCsvToColumns for imports
   lib/sqlsplit.ts     Shared top-level-`;` splitter (+ isEmptyStatement/splitBatch)
@@ -181,8 +223,9 @@ docs/                 GitHub Pages site (index.html + styles.css + app.js, no bu
 src-tauri/
   src/lib.rs          Library root (re-exports db + models for tests)
   src/main.rs         34 thin Tauri commands (wrappers over db.rs)
-  src/db.rs           All SQL + connection pool (Arc<Mutex<Client>>)
-  src/models.rs       Serde structs
+  src/db.rs           All PostgreSQL + Oracle SQL, DbConnection dispatch,
+                      Oracle unit tests (splitter/connect string/size helper)
+  src/models.rs       Serde structs (engine on ConnectionProfile)
   tests/live_db.rs    Integration tests vs real PostgreSQL (13 tests)
   tauri.conf.json     Window (1280×800, min 960×600) + bundle config
   capabilities/default.json  Permissions
@@ -190,7 +233,7 @@ src-tauri/
 scripts/              sync-version.mjs (package.json → tauri.conf.json + Cargo.toml),
                       artifact-names.mjs (versionless bundle names),
                       build-release.mjs (collects bundles into ./releases/)
-screenshots/          13 verified UI states (app-01 … app-13)
+screenshots/          15 verified UI states (app-01 … app-15, incl. Oracle)
 seed.sql              demo_db seed (users/orders/products, order_summary view,
                       auth.sessions, billing.invoices)
 docker-compose.yml    Local postgres:16 + seed mount
@@ -208,6 +251,8 @@ npx tsc --noEmit
 npm run build            # required before any cargo command (embeds ../dist)
 docker compose up -d     # postgres:16 on 5432, password `postgres`
 npm run test:db          # = build + cargo test --test live_db; needs the compose DB
+# Oracle splitter / connect-string / ROWID helper unit tests (no Oracle server needed):
+cargo test --lib --manifest-path src-tauri/Cargo.toml
 ```
 
 Env overrides: `PG_HOST PG_PORT PG_USER PG_PASSWORD PG_DB` (defaults

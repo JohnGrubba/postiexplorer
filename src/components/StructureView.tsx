@@ -11,9 +11,9 @@ import {
   setColumnDefault,
   setColumnNullable,
 } from "../lib/api";
-import type { ColumnEntry, NewColumnDef, TablePrivileges } from "../types";
+import type { ColumnEntry, DbEngine, NewColumnDef, TablePrivileges } from "../types";
 
-const COMMON_TYPES = [
+const PG_TYPES = [
   "TEXT",
   "VARCHAR(255)",
   "INTEGER",
@@ -35,22 +35,41 @@ const COMMON_TYPES = [
   "INTERVAL",
 ];
 
+const ORACLE_TYPES = [
+  "VARCHAR2(255)",
+  "NVARCHAR2(255)",
+  "CHAR(1)",
+  "NUMBER",
+  "NUMBER(10)",
+  "NUMBER(19)",
+  "NUMBER(10,2)",
+  "DATE",
+  "TIMESTAMP",
+  "TIMESTAMP WITH TIME ZONE",
+  "CLOB",
+  "BLOB",
+  "RAW(16)",
+];
+
 const inputCls =
   "h-9 w-full rounded-lg border border-edge bg-void px-2.5 font-mono text-[13px] text-slate-100 outline-none focus:border-neon/60 disabled:opacity-40";
 
 export default function StructureView({
   schema,
   table,
+  engine,
   tableKind,
   onRefreshTables,
   onTableDropped,
 }: {
   schema: string | null;
   table: string | null;
+  engine: DbEngine;
   tableKind?: string;
   onRefreshTables?: () => void;
   onTableDropped?: () => void;
 }) {
+  const commonTypes = engine === "oracle" ? ORACLE_TYPES : PG_TYPES;
   const [cols, setCols] = useState<ColumnEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -298,6 +317,7 @@ export default function StructureView({
           saving={saving}
           error={mutError}
           allowPrimary
+          types={commonTypes}
           onClose={() => {
             if (!saving) {
               setShowAdd(false);
@@ -313,6 +333,7 @@ export default function StructureView({
           column={editing}
           saving={saving}
           error={mutError}
+          types={commonTypes}
           onClose={() => {
             if (!saving) {
               setEditing(null);
@@ -422,6 +443,7 @@ function ColumnDialog({
   error,
   allowPrimary,
   initial,
+  types,
   onClose,
   onSave,
 }: {
@@ -430,11 +452,12 @@ function ColumnDialog({
   error: string | null;
   allowPrimary?: boolean;
   initial?: { name: string; dataType: string; nullable: boolean; def: string; primary?: boolean };
+  types: string[];
   onClose: () => void;
   onSave: (col: NewColumnDef) => void;
 }) {
   const [name, setName] = useState(initial?.name ?? "");
-  const [dataType, setDataType] = useState(initial?.dataType ?? "TEXT");
+  const [dataType, setDataType] = useState(initial?.dataType ?? types[0] ?? "TEXT");
   const [nullable, setNullable] = useState(initial?.nullable ?? true);
   const [def, setDef] = useState(initial?.def ?? "");
   const [primary, setPrimary] = useState(initial?.primary ?? false);
@@ -476,10 +499,10 @@ function ColumnDialog({
               spellCheck={false}
               list="px-col-types"
               className={inputCls}
-              placeholder="TEXT"
+              placeholder={types[0] ?? "TEXT"}
             />
             <datalist id="px-col-types">
-              {COMMON_TYPES.map((t) => (
+              {types.map((t) => (
                 <option key={t} value={t} />
               ))}
             </datalist>
@@ -529,12 +552,14 @@ function EditColumnDialog({
   column,
   saving,
   error,
+  types,
   onClose,
   onSave,
 }: {
   column: ColumnEntry;
   saving: boolean;
   error: string | null;
+  types: string[];
   onClose: () => void;
   onSave: (draft: { name: string; dataType: string; nullable: boolean; def: string }) => void;
 }) {
@@ -573,7 +598,7 @@ function EditColumnDialog({
             <span className="mb-1 block text-xs font-semibold text-slate-400">Type</span>
             <input value={dataType} onChange={(e) => setDataType(e.target.value)} spellCheck={false} list="px-col-types-edit" className={inputCls} />
             <datalist id="px-col-types-edit">
-              {COMMON_TYPES.map((t) => (
+              {types.map((t) => (
                 <option key={t} value={t} />
               ))}
             </datalist>

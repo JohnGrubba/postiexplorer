@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PostiExplorer — Modern PostgreSQL Explorer</title>
-  <meta name="description" content="PostiExplorer is a fast, single-binary PostgreSQL explorer. Browse schemas, edit rows, diagram your ER model and run SQL — on Windows, Linux and macOS. Free and open source (MIT)." />
-  <meta property="og:title" content="PostiExplorer — Modern PostgreSQL Explorer" />
-  <meta property="og:description" content="Single-binary PostgreSQL explorer for Windows, Linux & macOS. Browse, edit, diagram, query. MIT open source." />
+  <title>PostiExplorer — Modern PostgreSQL &amp; Oracle Explorer</title>
+  <meta name="description" content="PostiExplorer is a fast, single-binary PostgreSQL and Oracle explorer. Browse schemas, edit rows, diagram your ER model and run SQL — on Windows, Linux and macOS. Free and open source (MIT)." />
+  <meta property="og:title" content="PostiExplorer — Modern PostgreSQL &amp; Oracle Explorer" />
+  <meta property="og:description" content="Single-binary PostgreSQL & Oracle explorer for Windows, Linux & macOS. Browse, edit, diagram, query. No Oracle Instant Client required. MIT open source." />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="stylesheet" href="./styles.css" />
@@ -55,8 +55,8 @@
       <div class="hero-grid">
         <div class="hero-copy">
           <p class="pill"><span class="dot"></span><span id="releaseLine">MIT · Tauri v2 + React · single binary</span></p>
-          <h1>PostgreSQL,<br />finally <span class="grad">nice to explore.</span></h1>
-          <p class="lede">Browse schemas, edit rows without PKs, diagram your ER model and run multi-statement SQL — from one fast native binary. No Electron, no Java, no account.</p>
+          <h1>PostgreSQL &amp; Oracle,<br />finally <span class="grad">nice to explore.</span></h1>
+          <p class="lede">Browse schemas, edit rows without PKs, diagram your ER model and run multi-statement SQL — from one fast native binary. No Electron, no Java, no Oracle Instant Client, no account.</p>
           <div class="hero-actions">
             <a class="btn primary lg" id="heroDownload" href="#downloads">Download for <span id="heroOs">your OS</span></a>
             <a class="btn ghost lg" href="https://github.com/JohnGrubba/postiexplorer" target="_blank" rel="noopener">View on GitHub</a>
@@ -67,9 +67,10 @@
             <a href="https://github.com/JohnGrubba/postiexplorer/blob/main/LICENSE" target="_blank" rel="noopener"><img src="https://img.shields.io/github/license/JohnGrubba/postiexplorer" alt="license: MIT" /></a>
             <img src="https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-8b5cf6" alt="platforms: Windows, Linux, macOS" />
             <img src="https://img.shields.io/badge/postgres-16+-22d3ee" alt="postgres 16+" />
+            <img src="https://img.shields.io/badge/oracle-12c%2B-f97316" alt="oracle 12c+" />
           </div>
           <div class="stats">
-            <div><strong>~13 MB</strong><span>single binary</span></div>
+            <div><strong>2</strong><span>engines · 1 binary</span></div>
             <div><strong>3 OSs</strong><span>+ ARM64 builds</span></div>
             <div><strong>&lt;10 MB</strong><span>backend RAM · avg</span></div>
             <div><strong>≈0%</strong><span>idle CPU</span></div>
@@ -113,7 +114,7 @@ $ npm run tauri dev <span class="c"># desktop + live backend</span></code></pre>
     <section class="strip">
       <div class="wrap strip-in">
         <span>BUILT WITH</span>
-        <strong>Tauri v2</strong><strong>Rust</strong><strong>React</strong><strong>TypeScript</strong><strong>tokio-postgres</strong><strong>Tailwind</strong>
+        <strong>Tauri v2</strong><strong>Rust</strong><strong>React</strong><strong>TypeScript</strong><strong>tokio-postgres</strong><strong>oracledb</strong><strong>Tailwind</strong>
       </div>
     </section>
 
@@ -121,20 +122,20 @@ $ npm run tauri dev <span class="c"># desktop + live backend</span></code></pre>
     <section class="wrap section" id="features">
       <p class="kicker">Features</p>
       <h2>Everything you need. <span class="grad">Nothing you rent.</span></h2>
-      <p class="sub">One binary covers the full daily workflow — from first connection to ER diagram to SQL dump.</p>
+      <p class="sub">One binary covers the full daily workflow for PostgreSQL and Oracle — from first connection to ER diagram to production SQL.</p>
       <div class="grid">
-        <article class="card"><div class="ic">🔌</div><h3>Connections &amp; picker</h3><p>Saved profiles with test-connection, latency + server version. Leave the database empty to land on the <code>postgres</code> maintenance DB, then switch databases without reconnecting.</p></article>
+        <article class="card"><div class="ic">🔌</div><h3>PostgreSQL &amp; Oracle connections</h3><p>Pick an engine per saved profile with test-connection, latency + server version. PostgreSQL database picker included; Oracle connects by service name or full descriptor — no Instant Client install.</p></article>
         <article class="card"><div class="ic">🗂</div><h3>Schema explorer</h3><p>Schemas, tables, views, matviews &amp; foreign tables with filters, row estimates, sizes, lock icons for missing privileges — per-schema failures never wipe the tree.</p></article>
-        <article class="card"><div class="ic">✏️</div><h3>Data editing, PK-optional</h3><p>Paginated grid with 3-state sort, multi-select bulk delete, and ctid-addressed editing that works even without primary keys. NULL / DEFAULT / Value modes per column.</p></article>
+        <article class="card"><div class="ic">✏️</div><h3>Data editing, PK-optional</h3><p>Paginated grid with 3-state sort, multi-select bulk delete, and ctid / ROWID-addressed editing that works even without primary keys. NULL / DEFAULT / Value modes per column.</p></article>
         <article class="card"><div class="ic">🧱</div><h3>Structure (DDL) editing</h3><p>Create tables, add / rename / retype columns, manage NOT NULL &amp; defaults, drop columns &amp; tables — all privilege-gated, identifiers safely quoted.</p></article>
         <article class="card"><div class="ic">🕸</div><h3>Interactive ER diagram</h3><p>Pan / zoom / drag-to-arrange canvas with 4 auto-layouts, search across tables <em>and</em> columns, isolate, SVG export and Mermaid copy.</p></article>
-        <article class="card"><div class="ic">⚡</div><h3>Multi-statement SQL</h3><p>Quote- and dollar-quote-aware batch runner with per-statement tabs, timing, history, persisted queries and BOM-correct CSV export.</p></article>
+        <article class="card"><div class="ic">⚡</div><h3>Multi-statement SQL</h3><p>PostgreSQL-aware splitting (quotes, comments, dollar-quotes) plus Oracle-aware splitting that preserves PL/SQL blocks. Per-statement tabs, timing, history, persisted queries, CSV export.</p></article>
         <article class="card"><div class="ic">📥</div><h3>CSV import &amp; export</h3><p>RFC-4180 import with header or positional mapping, preview and chunked 500-row batches — plus one-click table export up to 50k rows.</p></article>
-        <article class="card"><div class="ic">💾</div><h3>SQL dump &amp; restore</h3><p>Logical <code>.sql</code> dumps (DDL + parents-first INSERTs, views last) per database or per table, with chunked, progress-tracked restore.</p></article>
-        <article class="card"><div class="ic">👥</div><h3>Role manager</h3><p>Create / edit / drop LOGIN roles, manage memberships, connection limits and expiry — read-only pill for non-superusers, server-side enforcement.</p></article>
+        <article class="card"><div class="ic">💾</div><h3>SQL dump &amp; restore (PostgreSQL)</h3><p>Logical <code>.sql</code> dumps (DDL + parents-first INSERTs, views last) per database or per table, with chunked, progress-tracked restore. Oracle DDL is available per table via <code>DBMS_METADATA</code>.</p></article>
+        <article class="card"><div class="ic">👥</div><h3>Role manager (PostgreSQL)</h3><p>Create / edit / drop LOGIN roles, manage memberships, connection limits and expiry — read-only pill for non-superusers, server-side enforcement. Hidden for Oracle connections.</p></article>
         <article class="card"><div class="ic">🖥</div><h3>Server overview</h3><p>Version, database size, table count, connections and uptime at a glance.</p></article>
         <article class="card"><div class="ic">🛡</div><h3>Privilege-aware UI</h3><p>Every button is gated up front by real <code>GRANT</code> checks — and the server still says no to bypass attempts (covered by a readonly-role test).</p></article>
-        <article class="card"><div class="ic">🌐</div><h3>Web preview</h3><p>Try it in the browser with built-in mock data — zero install, zero database. The desktop build swaps in the live Rust backend.</p></article>
+        <article class="card"><div class="ic">🌐</div><h3>Web preview</h3><p>Try it in the browser with built-in mock data — PostgreSQL and Oracle-flavoured datasets, zero install, zero database. The desktop build swaps in the live Rust backend.</p></article>
         <aside class="card wide">
           <div class="ic">🪶</div>
           <div class="wide-copy">
@@ -213,12 +214,12 @@ $ npm run tauri dev      # desktop window + live DB</code></pre>
         <div class="card list">
           <h3>✅ Implemented</h3>
           <ul>
-            <li>Connections, database picker, explorer</li>
-            <li>Data grid + ctid editing, structure / DDL</li>
-            <li>ER diagram, multi-statement query editor</li>
-            <li>CSV import / export, SQL dump &amp; restore</li>
-            <li>Role manager, server overview, privileges</li>
-            <li>Multi-OS CI with live-DB tests</li>
+            <li>PostgreSQL &amp; Oracle connections, explorer</li>
+            <li>Data grid + ctid / ROWID editing, structure / DDL</li>
+            <li>ER diagram, multi-statement query editor (PL/SQL aware)</li>
+            <li>CSV import / export, PostgreSQL SQL dump &amp; restore</li>
+            <li>Role manager (PostgreSQL), server overview, privileges</li>
+            <li>Multi-OS CI with live-PostgreSQL tests</li>
           </ul>
         </div>
         <div class="card list">
@@ -228,7 +229,9 @@ $ npm run tauri dev      # desktop window + live DB</code></pre>
             <li>Triggers explorer</li>
             <li>Extensions manager</li>
             <li>EXPLAIN ANALYZE visualizer</li>
-            <li>Real TLS encryption (<code>sslmode=require</code>)</li>
+            <li>Oracle user/role management + logical dump</li>
+            <li>Oracle wallet / TCPS settings UI</li>
+            <li>Real PostgreSQL TLS encryption (<code>sslmode=require</code>)</li>
           </ul>
           <a class="btn ghost sm" href="https://github.com/JohnGrubba/postiexplorer/issues" target="_blank" rel="noopener">Request a feature →</a>
         </div>
@@ -253,8 +256,8 @@ $ npm run tauri dev      # desktop window + live DB</code></pre>
       <div class="faq" id="faqList">
         <details open><summary>Is PostiExplorer really free?</summary><p>Yes — MIT licensed, no paywall, no account, no telemetry. Binaries are built in public by GitHub Actions on every push to <code>main</code>.</p></details>
         <details><summary>Which platforms are supported?</summary><p>Windows x64 (+ ARM64 installer), Linux x64 (AppImage + .deb) and macOS Apple Silicon (.dmg). The site auto-detects your OS and picks the right file.</p></details>
-        <details><summary>Do I need to install PostgreSQL first?</summary><p>No — but you need a server to connect to. For local dev, <code>docker compose up -d</code> starts a seeded postgres:16. You can also click around the browser preview with mock data first.</p></details>
-        <details><summary>Can I edit tables without a primary key?</summary><p>Yes. Row edits are addressed by PostgreSQL's internal <code>ctid</code>, so insert / update / delete work even on PK-less tables. Views and matviews stay read-only.</p></details>
+        <details><summary>Do I need to install PostgreSQL or Oracle client libraries first?</summary><p>No — but you need a server to connect to. For local dev, <code>docker compose up -d</code> starts a seeded postgres:16. Oracle works through the pure-Rust <code>oracledb</code> driver: no Instant Client or OCI install. You can also click around the browser preview with mock data first.</p></details>
+        <details><summary>Can I edit tables without a primary key?</summary><p>Yes. Row edits are addressed by PostgreSQL's internal <code>ctid</code> or Oracle's <code>ROWID</code>, so insert / update / delete work even on PK-less tables. Views and matviews stay read-only.</p></details>
         <details><summary>Is my connection secure?</summary><p>Connections are direct from your machine to your database — no cloud in between. Note: <code>sslmode=require</code> is currently accepted but the backend still uses plaintext (<code>NoTls</code>); real TLS is on the roadmap. Don't expose dev databases to the internet.</p></details>
         <details><summary>How light is it, really?</summary><p>Very: the native Rust backend averages under 10&nbsp;MB RAM and idles near 0% CPU, and Tauri uses your OS webview instead of bundling Chromium — so there's no 200&nbsp;MB runtime tax like Electron apps pay. (Total app memory also includes the system WebView itself, which the OS manages and shares with other apps.)</p></details>
         <details><summary>How do I update?</summary><p>Download links are versionless and always point at the newest CI build — just grab the file again. Installers carry the version internally for upgrade detection.</p></details>
@@ -286,7 +289,7 @@ $ npm run tauri dev      # desktop window + live DB</code></pre>
         <a href="https://github.com/JohnGrubba/postiexplorer/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
         <a href="https://github.com/JohnGrubba/postiexplorer/blob/main/LICENSE" target="_blank" rel="noopener">MIT</a>
       </nav>
-      <p class="fine">MIT © 2026 Jonas Grubbauer · Built with Tauri, tokio-postgres, React &amp; Tailwind</p>
+      <p class="fine">MIT © 2026 Jonas Grubbauer · Built with Tauri, tokio-postgres, oracledb, React &amp; Tailwind</p>
     </div>
   </footer>
 

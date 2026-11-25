@@ -20,6 +20,7 @@ fn profile() -> ConnectionProfile {
         password: std::env::var("PG_PASSWORD").unwrap_or("postgres".into()),
         database: std::env::var("PG_DB").unwrap_or("demo_db".into()),
         sslmode: "prefer".into(),
+        engine: "postgres".into(),
     }
 }
 

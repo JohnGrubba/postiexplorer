@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Download, FolderOpen, History, Play, Trash2 } from "lucide-react";
 import { executeSqlBatch } from "../lib/api";
 import { buildCsv, downloadTextFile } from "../lib/download";
-import type { BatchQueryResult, QueryResult } from "../types";
+import type { BatchQueryResult, DbEngine, QueryResult } from "../types";
 import DataGrid from "./DataGrid";
 
 const SAMPLE = `SELECT u.display_name, u.email, count(o.id) AS orders
@@ -11,6 +11,8 @@ LEFT JOIN public.orders o ON o.user_id = u.id
 GROUP BY 1, 2
 ORDER BY orders DESC
 LIMIT 50;`;
+
+const ORACLE_SAMPLE = `SELECT USER AS current_user, SYSDATE AS server_time FROM dual;`;
 
 const HISTORY_LIMIT = 20;
 const STORAGE_PREFIX = "postiexplorer.query.v1.";
@@ -24,8 +26,11 @@ function quoteIdent(id: string): string {
 }
 
 /** Working starter query for the current selection — quoted so any table name runs. */
-function selectAllFor(schema: string | null, table: string | null): string {
-  if (!schema || !table) return SAMPLE;
+function selectAllFor(schema: string | null, table: string | null, engine: DbEngine): string {
+  if (!schema || !table) return engine === "oracle" ? ORACLE_SAMPLE : SAMPLE;
+  if (engine === "oracle") {
+    return `SELECT *\nFROM ${quoteIdent(schema)}.${quoteIdent(table)}\nFETCH FIRST 100 ROWS ONLY;`;
+  }
   return `SELECT *\nFROM ${quoteIdent(schema)}.${quoteIdent(table)}\nLIMIT 100;`;
 }
 
@@ -102,12 +107,14 @@ export default function QueryView({
   persistKey,
   schema,
   table,
+  engine,
 }: {
   persistKey: string;
   schema: string | null;
   table: string | null;
+  engine: DbEngine;
 }) {
-  const [sql, setSql] = useState(SAMPLE);
+  const [sql, setSql] = useState(() => (engine === "oracle" ? ORACLE_SAMPLE : SAMPLE));
   const [batch, setBatch] = useState<BatchQueryResult | null>(null);
   const [activeIdx, setActiveIdx] = useState(0);
   const [running, setRunning] = useState(false);
@@ -140,9 +147,9 @@ export default function QueryView({
   // following the selection until the user edits, runs, or restores a session.
   useEffect(() => {
     if (touchedRef.current) return;
-    setSql(selectAllFor(schema, table));
+    setSql(selectAllFor(schema, table, engine));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [schema, table]);
+  }, [schema, table, engine]);
 
   // Flush pending writes on unmount.
   useEffect(() => {
@@ -167,7 +174,7 @@ export default function QueryView({
       keyRef.current = persistKey;
       const saved = loadSavedState(persistKey);
       touchedRef.current = saved ? (saved.touched ?? true) : false;
-      setSql(saved?.sql ?? selectAllFor(schema, table));
+      setSql(saved?.sql ?? selectAllFor(schema, table, engine));
       setHistory(saved?.history ?? []);
       setBatch(saved?.batch ?? null);
       setActiveIdx(saved?.activeIdx ?? 0);
@@ -185,7 +192,7 @@ export default function QueryView({
         timerRef.current = null;
       }
     };
-  }, [persistKey, sql, history, batch, activeIdx, schema, table]);
+  }, [persistKey, sql, history, batch, activeIdx, schema, table, engine]);
 
   async function run(query?: string) {
     const q = (query ?? sql).trim();
@@ -268,7 +275,7 @@ export default function QueryView({
         }}
         spellCheck={false}
         className="h-[150px] w-full shrink-0 resize-none border-b border-edge bg-void p-3 font-mono text-[13px] leading-relaxed text-slate-100 outline-none placeholder:text-slate-600 focus:bg-void"
-        placeholder="SELECT * FROM public.users LIMIT 50;"
+        placeholder={engine === "oracle" ? "SELECT * FROM \"SCOTT\".\"EMP\" FETCH FIRST 50 ROWS ONLY;" : "SELECT * FROM public.users LIMIT 50;"}
       />
 
       {error && <div className="shrink-0 border-b border-red-500/30 bg-red-500/10 px-3 py-2 font-mono text-xs text-red-300">{error}</div>}

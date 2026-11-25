@@ -174,7 +174,7 @@ export default function RowEditorDialog({ mode, columns, initial, saving, error,
                     {c.default_value != null && (
                       <button
                         onClick={() => setField(c.name, { mode: "default" })}
-                        title={mode === "insert" ? "Omit column so PostgreSQL applies its DEFAULT" : "Reset column to its DEFAULT"}
+                        title={mode === "insert" ? "Omit column so the database applies its DEFAULT" : "Reset column to its DEFAULT"}
                         className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition ${
                           f.mode === "default" ? "bg-neon/20 text-neon" : "bg-white/5 text-slate-500 hover:text-slate-300"
                         }`}

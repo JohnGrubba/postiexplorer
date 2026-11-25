@@ -2,7 +2,7 @@
   "name": "postiexplorer",
   "private": true,
   "version": "1.0.0",
-  "description": "Modern single-binary PostgreSQL explorer (Tauri v2 + React)",
+  "description": "Modern single-binary PostgreSQL & Oracle explorer (Tauri v2 + React)",
   "license": "MIT",
   "author": "Jonas Grubbauer",
   "homepage": "https://github.com/JohnGrubba/postiexplorer",
@@ -15,6 +15,7 @@
   },
   "keywords": [
     "postgresql",
+    "oracle",
     "database",
     "explorer",
     "tauri",

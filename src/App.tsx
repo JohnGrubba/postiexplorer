@@ -12,12 +12,13 @@ import ConnectionDialog from "./components/ConnectionDialog";
 import StatusBar from "./components/StatusBar";
 import { connect, disconnect, getConnectionId, listDatabases, listSchemas, listTables, testConnection } from "./lib/api";
 import { loadProfiles, saveProfiles, newProfile } from "./lib/profiles";
-import type { ConnectionProfile, DatabaseEntry, MainTab, SchemaEntry, TableEntry } from "./types";
+import type { ConnectionProfile, DatabaseEntry, DbEngine, MainTab, SchemaEntry, TableEntry } from "./types";
 
 export default function App() {
   const [profiles, setProfiles] = useState<ConnectionProfile[]>(() => loadProfiles());
   const [activeId, setActiveId] = useState<string | null>(() => loadProfiles()[0]?.id ?? null);
   const [connected, setConnected] = useState(false);
+  const [connectedEngine, setConnectedEngine] = useState<DbEngine | null>(null);
   const [busy, setBusy] = useState(false);
   const [switchingDb, setSwitchingDb] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -48,6 +49,7 @@ export default function App() {
       const demo: ConnectionProfile = {
         id: "demo-local",
         name: "Localhost",
+        engine: "postgres",
         host: "localhost",
         port: 5432,
         user: "postgres",
@@ -85,13 +87,14 @@ export default function App() {
       }
       setTablesBySchema(map);
       if (!schema) {
-        const firstSelectable = map["public"]?.find((t) => t.can_select) ?? Object.values(map).flat().find((t) => t.can_select);
+        const all = Object.values(map).flat();
+        const firstSelectable = all.find((t) => t.can_select);
         if (firstSelectable) {
           setSchema(firstSelectable.schema);
           setTable(firstSelectable.name);
-        } else if (map["public"]?.[0]) {
-          setSchema("public");
-          setTable(map["public"][0].name);
+        } else if (all[0]) {
+          setSchema(all[0].schema);
+          setTable(all[0].name);
         }
       }
     } catch (e) {
@@ -109,16 +112,22 @@ export default function App() {
       const t0 = performance.now();
       await connect(active);
       setLatency(Math.round(performance.now() - t0));
+      setConnectedEngine(active.engine);
       setConnected(true);
       const dbs = await listDatabases().catch(() => []);
       setDatabases(dbs);
-      setCurrentDb(active.database.trim() !== "" ? active.database : "postgres");
+      if (active.engine === "oracle") {
+        setCurrentDb(dbs[0]?.name ?? active.database);
+      } else {
+        setCurrentDb(active.database.trim() !== "" ? active.database : "postgres");
+      }
       setSchema(null);
       setTable(null);
       await refreshTree();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setConnected(false);
+      setConnectedEngine(null);
     } finally {
       setBusy(false);
     }
@@ -126,6 +135,8 @@ export default function App() {
 
   async function handleSwitchDatabase(db: string) {
     if (!active || db === currentDb) return;
+    // Oracle connections are bound to one service; there is no cross-database switch.
+    if (active.engine === "oracle") return;
     const target = databases.find((d) => d.name === db);
     if (target && !target.can_connect) {
       setError(`Missing CONNECT privilege on database "${db}" — switching is disabled for the current user.`);
@@ -153,6 +164,7 @@ export default function App() {
   async function handleDisconnect() {
     await disconnect();
     setConnected(false);
+    setConnectedEngine(null);
     setDatabases([]);
     setCurrentDb(null);
     setSchemas([]);
@@ -161,13 +173,20 @@ export default function App() {
     setTable(null);
   }
 
+  // While connected, the UI must reflect the live connection's engine — not a
+  // profile the user merely highlighted in the dropdown.
+  const uiEngine: DbEngine = connected ? (connectedEngine ?? "postgres") : (active?.engine ?? "postgres");
+  const isOracle = uiEngine === "oracle";
+  useEffect(() => {
+    if (isOracle && tab === "roles") setTab("data");
+  }, [isOracle, tab]);
   const tabs: { id: MainTab; label: string; icon: typeof Table2 }[] = [
     { id: "data", label: "Data", icon: Table2 },
     { id: "structure", label: "Structure", icon: Braces },
     { id: "er", label: "ER Model", icon: Network },
     { id: "query", label: "Query", icon: Braces },
     { id: "info", label: "Server", icon: Info },
-    { id: "roles", label: "Roles", icon: Users },
+    ...(isOracle ? [] : [{ id: "roles" as MainTab, label: "Roles", icon: Users }]),
   ];
 
   // Query state (text, history, last result) is kept per profile + database.
@@ -188,6 +207,7 @@ export default function App() {
           connected={connected}
           currentDb={currentDb}
           busy={busy}
+          engine={uiEngine}
           onSelect={setActiveId}
           onConnect={handleConnect}
           onDisconnect={handleDisconnect}
@@ -203,6 +223,7 @@ export default function App() {
               profiles={profiles}
               active={active}
               connected={connected}
+              engine={uiEngine}
               databases={databases}
               currentDb={currentDb}
               switchingDb={switchingDb}
@@ -211,7 +232,7 @@ export default function App() {
               selectedSchema={schema}
               selectedTable={table}
               loadingTree={loadingTree}
-              onNew={() => setDialog(newProfile())}
+              onNew={() => setDialog(newProfile(uiEngine))}
               onDelete={(id) => {
                 setProfiles((p) => p.filter((x) => x.id !== id));
                 if (activeId === id) setActiveId(null);
@@ -251,11 +272,12 @@ export default function App() {
             </div>
 
             <div className="flex min-h-0 flex-1 overflow-hidden">
-              {tab === "data" && <TableDataView schema={schema} table={table} />}
+              {tab === "data" && <TableDataView schema={schema} table={table} engine={uiEngine} />}
               {tab === "structure" && (
                 <StructureView
                   schema={schema}
                   table={table}
+                  engine={uiEngine}
                   tableKind={schema && table ? tablesBySchema[schema]?.find((t) => t.name === table)?.kind : undefined}
                   onRefreshTables={refreshTree}
                   onTableDropped={() => {
@@ -269,15 +291,24 @@ export default function App() {
               {/* Keep the query editor mounted while hidden so selecting another
                   table (which hops to the Data tab) never wipes its state. */}
               <div className={tab === "query" ? "flex min-h-0 flex-1 overflow-hidden" : "hidden"}>
-                <QueryView persistKey={queryPersistKey} schema={schema} table={table} />
+                <QueryView persistKey={queryPersistKey} schema={schema} table={table} engine={uiEngine} />
               </div>
-              {tab === "info" && <InfoView key={currentDb ?? "none"} connected={connected} />}
-              {tab === "roles" && <RolesView key={currentDb ?? "none"} connected={connected} />}
+              {tab === "info" && (
+                <InfoView key={currentDb ?? "none"} connected={connected} engine={uiEngine} />
+              )}
+              {tab === "roles" && !isOracle && <RolesView key={currentDb ?? "none"} connected={connected} />}
             </div>
           </main>
         </div>
 
-        <StatusBar connected={connected} database={currentDb} schema={schema} table={table} latency={latency} />
+        <StatusBar
+          connected={connected}
+          database={currentDb}
+          schema={schema}
+          table={table}
+          latency={latency}
+          engine={uiEngine}
+        />
       </div>
 
       {dialog && (
@@ -291,7 +322,8 @@ export default function App() {
           }}
           onTest={async (p) => {
             const r = await testConnection(p);
-            return r.ok ? `OK · ${r.version ?? "PostgreSQL"} · ${r.latency_ms} ms` : `FAILED · ${r.error}`;
+            const fallback = p.engine === "oracle" ? "Oracle" : "PostgreSQL";
+            return r.ok ? `OK · ${r.version ?? fallback} · ${r.latency_ms} ms` : `FAILED · ${r.error}`;
           }}
         />
       )}
