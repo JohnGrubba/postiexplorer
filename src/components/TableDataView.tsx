@@ -110,6 +110,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
   }
 
   function clearFilters() {
+    if (filterKey(filters) === filterKey({})) return;
     setFilters({});
     setPage(0);
     void load(0, pageSize, orderBy, orderDir, {});
@@ -445,8 +446,16 @@ export default function TableDataView({ schema, table, engine }: Props) {
           <Upload size={13} /> Import
         </button>
         <button
-          onClick={() => setShowFilters((v) => !v)}
-          title="Show the SQL Developer style filter row under the headers"
+          onClick={() => {
+            // Hiding the filter row resets every column filter.
+            if (showFilters) {
+              setShowFilters(false);
+              clearFilters();
+            } else {
+              setShowFilters(true);
+            }
+          }}
+          title={showFilters ? "Hide the filter row and clear all filters" : "Show the SQL Developer style filter row under the headers"}
           className={`${btn} ${showFilters ? "border-neon/40 text-neon" : ""}`}
         >
           <Filter size={13} /> Filter{activeFilters.length > 0 ? ` (${activeFilters.length})` : ""}
