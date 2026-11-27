@@ -52,6 +52,12 @@ export interface ColumnEntry {
   is_primary: boolean;
 }
 
+/** One data-grid filter-row entry (`value` accepts SQL Developer syntax). */
+export interface ColumnFilter {
+  column: string;
+  value: string;
+}
+
 export interface TableDataResult {
   columns: string[];
   column_types: string[];
@@ -149,8 +155,6 @@ export interface ServerInfo {
   connection_count: number;
   max_connections: number;
 }
-
-export type MainTab = "data" | "structure" | "query" | "info" | "er" | "roles";
 
 export interface ErRelation {
   constraint_name: string;

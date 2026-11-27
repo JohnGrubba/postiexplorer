@@ -566,6 +566,344 @@ async fn fetch_column_defs(
     ))
 }
 
+// ── Data-grid filter row ─────────────────────────────────────────
+// The filter row accepts the same compact expressions as Oracle SQL
+// Developer: `=x`, `!=x`, `<>x`, `>x`, `>=x`, `<x`, `<=x`, `like %x%`,
+// `ilike %x%`, `not like`, `in (a, b)`, `null`, `not null`, or a bare
+// value for equality. Wildcards in a bare value switch it to `LIKE`.
+
+enum FilterExpr {
+    /// `true` = IS NOT NULL.
+    IsNull(bool),
+    Compare(&'static str, String),
+    Like {
+        pattern: String,
+        case_insensitive: bool,
+        negate: bool,
+    },
+    In {
+        values: Vec<String>,
+        negate: bool,
+    },
+}
+
+fn unquote_filter_value(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        t[1..t.len() - 1].replace("''", "'")
+    } else {
+        t.to_string()
+    }
+}
+
+/// Split an `IN (...)` list on commas, keeping quoted commas intact.
+fn split_filter_list(inner: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_quote = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if in_quote && chars.peek() == Some(&'\'') {
+                current.push('\'');
+                chars.next();
+                continue;
+            }
+            in_quote = !in_quote;
+            current.push(ch);
+        } else if ch == ',' && !in_quote {
+            out.push(unquote_filter_value(&current));
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.trim().is_empty() || out.is_empty() {
+        out.push(unquote_filter_value(&current));
+    }
+    out.retain(|v| !v.trim().is_empty());
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+fn parse_filter(raw: &str) -> Option<FilterExpr> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    match lower.as_str() {
+        "null" | "is null" => return Some(FilterExpr::IsNull(false)),
+        "not null" | "is not null" => return Some(FilterExpr::IsNull(true)),
+        _ => {}
+    }
+
+    for (prefix, negate) in [("not in", true), ("in", false)] {
+        if lower.starts_with(prefix) {
+            let rest = s[prefix.len()..].trim_start();
+            if rest.starts_with('(') && rest.ends_with(')') {
+                return Some(FilterExpr::In {
+                    values: split_filter_list(&rest[1..rest.len() - 1]),
+                    negate,
+                });
+            }
+        }
+    }
+
+    for (prefix, case_insensitive, negate) in [
+        ("not ilike", true, true),
+        ("not like", false, true),
+        ("ilike", true, false),
+        ("like", false, false),
+    ] {
+        if lower.starts_with(prefix) && s[prefix.len()..].starts_with(char::is_whitespace) {
+            return Some(FilterExpr::Like {
+                pattern: unquote_filter_value(&s[prefix.len()..]),
+                case_insensitive,
+                negate,
+            });
+        }
+    }
+
+    for (token, op) in [
+        (">=", ">="),
+        ("<=", "<="),
+        ("<>", "<>"),
+        ("!=", "<>"),
+        ("=", "="),
+        (">", ">"),
+        ("<", "<"),
+    ] {
+        if let Some(rest) = s.strip_prefix(token) {
+            // Bare "=" followed by nothing means "no filter".
+            let value = unquote_filter_value(rest);
+            if value.is_empty() {
+                return None;
+            }
+            return Some(FilterExpr::Compare(op, value));
+        }
+    }
+
+    // Bare text: wildcards imply LIKE, everything else compares for equality
+    // (the SQL Developer default).
+    let value = unquote_filter_value(s);
+    if value.contains('%') || value.contains('_') {
+        Some(FilterExpr::Like {
+            pattern: value,
+            case_insensitive: false,
+            negate: false,
+        })
+    } else {
+        Some(FilterExpr::Compare("=", value))
+    }
+}
+
+/// Safe SQL type for `CAST($n AS …)` based on information_schema data_type.
+/// Unknown/array/user-defined types fall back to a `::text` comparison.
+fn pg_filter_cast(data_type: &str) -> Option<&'static str> {
+    match data_type.to_ascii_lowercase().as_str() {
+        "smallint" => Some("smallint"),
+        "integer" => Some("integer"),
+        "bigint" => Some("bigint"),
+        "numeric" | "decimal" => Some("numeric"),
+        "real" => Some("real"),
+        "double precision" => Some("double precision"),
+        "boolean" => Some("boolean"),
+        "date" => Some("date"),
+        "time without time zone" => Some("time"),
+        "time with time zone" => Some("timetz"),
+        "timestamp without time zone" => Some("timestamp"),
+        "timestamp with time zone" => Some("timestamptz"),
+        "text" | "character varying" | "character" | "name" => Some("text"),
+        "uuid" => Some("uuid"),
+        "json" => Some("json"),
+        "jsonb" => Some("jsonb"),
+        "xml" => Some("xml"),
+        "inet" => Some("inet"),
+        "cidr" => Some("cidr"),
+        "macaddr" => Some("macaddr"),
+        "macaddr8" => Some("macaddr8"),
+        "interval" => Some("interval"),
+        "money" => Some("money"),
+        _ => None,
+    }
+}
+
+fn pg_filter_where(
+    filters: &[ColumnFilter],
+    types: &HashMap<String, String>,
+) -> Result<(String, Vec<String>), String> {
+    let mut clauses = Vec::new();
+    let mut params: Vec<String> = Vec::new();
+    for f in filters {
+        let Some(expr) = parse_filter(&f.value) else {
+            continue;
+        };
+        let Some(data_type) = types.get(&f.column) else {
+            return Err(format!("unknown column \"{}\" in filter row", f.column));
+        };
+        let qc = quote_ident(&f.column)?;
+        let cast = pg_filter_cast(data_type);
+        let mut bind = |v: String| {
+            params.push(v);
+            format!("${}", params.len())
+        };
+        match expr {
+            FilterExpr::IsNull(negate) => {
+                clauses.push(format!("{qc} IS {}NULL", if negate { "NOT " } else { "" }))
+            }
+            FilterExpr::Compare(op, value) => {
+                let placeholder = bind(value);
+                clauses.push(match cast {
+                    Some(t) => format!("{qc} {op} CAST({placeholder}::text AS {t})"),
+                    None => format!("{qc}::text {op} {placeholder}"),
+                });
+            }
+            FilterExpr::Like {
+                pattern,
+                case_insensitive,
+                negate,
+            } => {
+                let placeholder = bind(pattern);
+                let op = match (case_insensitive, negate) {
+                    (true, false) => "ILIKE",
+                    (true, true) => "NOT ILIKE",
+                    (false, false) => "LIKE",
+                    (false, true) => "NOT LIKE",
+                };
+                clauses.push(format!("{qc}::text {op} {placeholder}"));
+            }
+            FilterExpr::In { values, negate } => {
+                let placeholders: Vec<String> = values
+                    .into_iter()
+                    .map(|v| {
+                        let p = bind(v);
+                        match cast {
+                            Some(t) => format!("CAST({p}::text AS {t})"),
+                            None => p,
+                        }
+                    })
+                    .collect();
+                let lhs = if cast.is_some() {
+                    qc
+                } else {
+                    format!("{qc}::text")
+                };
+                clauses.push(format!(
+                    "{lhs} {} ({})",
+                    if negate { "NOT IN" } else { "IN" },
+                    placeholders.join(", ")
+                ));
+            }
+        }
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    Ok((where_sql, params))
+}
+
+fn is_iso_date(v: &str) -> bool {
+    NaiveDate::parse_from_str(v, "%Y-%m-%d").is_ok()
+}
+
+fn is_iso_timestamp(v: &str) -> bool {
+    NaiveDateTime::parse_from_str(v, "%Y-%m-%d %H:%M:%S").is_ok()
+        || NaiveDateTime::parse_from_str(v, "%Y-%m-%dT%H:%M:%S").is_ok()
+}
+
+/// Oracle literal for a filter value. ISOs are wrapped in TO_DATE/TO_TIMESTAMP
+/// so the session NLS_DATE_FORMAT cannot break common `YYYY-MM-DD` input.
+fn ora_filter_literal(value: &str, data_type: &str) -> String {
+    let lit = quote_literal(value);
+    let dt = data_type.to_ascii_uppercase();
+    if dt == "DATE" {
+        if is_iso_date(value) {
+            return format!("TO_DATE({lit}, 'YYYY-MM-DD')");
+        }
+        if is_iso_timestamp(value) {
+            return format!("TO_DATE({lit}, 'YYYY-MM-DD HH24:MI:SS')");
+        }
+    } else if dt.starts_with("TIMESTAMP") {
+        if is_iso_timestamp(value) {
+            return format!("TO_TIMESTAMP({lit}, 'YYYY-MM-DD HH24:MI:SS')");
+        }
+        if is_iso_date(value) {
+            return format!("TO_TIMESTAMP({lit}, 'YYYY-MM-DD')");
+        }
+    }
+    lit
+}
+
+fn ora_filter_where(
+    filters: &[ColumnFilter],
+    types: &HashMap<String, String>,
+) -> Result<String, String> {
+    let mut clauses = Vec::new();
+    for f in filters {
+        let Some(expr) = parse_filter(&f.value) else {
+            continue;
+        };
+        let Some(data_type) = types.get(&f.column) else {
+            return Err(format!("unknown column \"{}\" in filter row", f.column));
+        };
+        let qc = ora_quote_ident(&f.column)?;
+        match expr {
+            FilterExpr::IsNull(negate) => {
+                clauses.push(format!("{qc} IS {}NULL", if negate { "NOT " } else { "" }))
+            }
+            FilterExpr::Compare(op, value) => clauses.push(format!(
+                "{qc} {op} {}",
+                ora_filter_literal(&value, data_type)
+            )),
+            FilterExpr::Like {
+                pattern,
+                case_insensitive,
+                negate,
+            } => {
+                let op = match (case_insensitive, negate) {
+                    (true, false) => "LIKE",
+                    (true, true) => "NOT LIKE",
+                    (false, false) => "LIKE",
+                    (false, true) => "NOT LIKE",
+                };
+                let pattern = if case_insensitive {
+                    format!("UPPER({})", quote_literal(&pattern))
+                } else {
+                    quote_literal(&pattern)
+                };
+                let lhs = if case_insensitive {
+                    format!("UPPER(TO_CHAR({qc}))")
+                } else {
+                    format!("TO_CHAR({qc})")
+                };
+                clauses.push(format!("{lhs} {op} {pattern}"));
+            }
+            FilterExpr::In { values, negate } => {
+                let rendered: Vec<String> = values
+                    .iter()
+                    .map(|v| ora_filter_literal(v, data_type))
+                    .collect();
+                clauses.push(format!(
+                    "{qc} {} ({})",
+                    if negate { "NOT IN" } else { "IN" },
+                    rendered.join(", ")
+                ));
+            }
+        }
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    Ok(where_sql)
+}
+
 pub async fn op_get_table_data(
     state: &DbState,
     connection_id: &str,
@@ -576,10 +914,46 @@ pub async fn op_get_table_data(
     order_by: Option<String>,
     order_dir: Option<String>,
 ) -> Result<TableDataResult, String> {
+    op_get_table_data_filtered(
+        state,
+        connection_id,
+        schema,
+        table,
+        limit,
+        offset,
+        order_by,
+        order_dir,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn op_get_table_data_filtered(
+    state: &DbState,
+    connection_id: &str,
+    schema: &str,
+    table: &str,
+    limit: i64,
+    offset: i64,
+    order_by: Option<String>,
+    order_dir: Option<String>,
+    filters: &[ColumnFilter],
+) -> Result<TableDataResult, String> {
     if let DbConnection::Oracle(conn) = conn_for(state, connection_id)? {
         let schema = schema.to_string();
         let table = table.to_string();
-        return ora_get_table_data(conn, schema, table, limit, offset, order_by, order_dir).await;
+        return ora_get_table_data(
+            conn,
+            schema,
+            table,
+            limit,
+            offset,
+            order_by,
+            order_dir,
+            filters.to_vec(),
+        )
+        .await;
     }
     let qs = quote_ident(schema)?;
     let qt = quote_ident(table)?;
@@ -612,8 +986,22 @@ pub async fn op_get_table_data(
     let can_update: bool = priv_row.get(2);
     let can_delete: bool = priv_row.get(3);
 
+    let has_filters = filters.iter().any(|f| parse_filter(&f.value).is_some());
+    let (where_sql, filter_params) = if has_filters {
+        let (names, data_types) = fetch_column_defs(&client, schema, table).await?;
+        let types: HashMap<String, String> = names.into_iter().zip(data_types).collect();
+        pg_filter_where(filters, &types)?
+    } else {
+        (String::new(), Vec::new())
+    };
+    let filter_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+        filter_params.iter().map(|p| p as _).collect();
+
     let total: i64 = client
-        .query_one(&format!("SELECT COUNT(*) FROM {qs}.{qt}"), &[])
+        .query_one(
+            &format!("SELECT COUNT(*) FROM {qs}.{qt}{where_sql}"),
+            &filter_refs,
+        )
         .await
         .map_err(pg_err)?
         .get(0);
@@ -629,14 +1017,18 @@ pub async fn op_get_table_data(
         order_sql.push_str(&format!(" ORDER BY {qc} {dir}"));
     }
 
-    let base = format!("SELECT * FROM {qs}.{qt}{order_sql} LIMIT {limit} OFFSET {offset}");
+    let base =
+        format!("SELECT * FROM {qs}.{qt}{where_sql}{order_sql} LIMIT {limit} OFFSET {offset}");
 
     // Fetch ctid alongside the page so every row can be addressed for
     // UPDATE/DELETE even when the table has no primary key.
     if editable {
-        let sql_ctid = format!("SELECT *, ctid::text AS \"__postiexplorer_ctid\" FROM {qs}.{qt}{order_sql} LIMIT {limit} OFFSET {offset}");
+        let sql_ctid = format!(
+            "SELECT *, ctid::text AS \"__postiexplorer_ctid\" FROM {qs}.{qt}{where_sql}{order_sql} \
+             LIMIT {limit} OFFSET {offset}"
+        );
         let t0 = Instant::now();
-        match client.query(&sql_ctid, &[]).await {
+        match client.query(&sql_ctid, &filter_refs).await {
             Ok(rows) => {
                 let ms = t0.elapsed().as_millis() as u64;
                 if rows.is_empty() {
@@ -706,7 +1098,7 @@ pub async fn op_get_table_data(
     }
 
     let t0 = Instant::now();
-    let rows = client.query(&base, &[]).await.map_err(pg_err)?;
+    let rows = client.query(&base, &filter_refs).await.map_err(pg_err)?;
     let ms = t0.elapsed().as_millis() as u64;
     if rows.is_empty() {
         let (columns, column_types) = fetch_column_defs(&client, schema, table).await?;
@@ -3099,6 +3491,29 @@ async fn ora_get_columns(
     .await
 }
 
+/// Column name → Oracle data_type for the filter row.
+fn ora_filter_column_types(
+    conn: &OraConnection,
+    schema: &str,
+    table: &str,
+) -> Result<HashMap<String, String>, String> {
+    let rows = ora_query_rows(
+        conn,
+        "SELECT column_name, data_type FROM all_tab_columns \
+         WHERE owner = :1 AND table_name = :2 ORDER BY column_id",
+        &[&schema as &dyn ToDbValue, &table as &dyn ToDbValue],
+    )?;
+    Ok(rows
+        .rows
+        .into_iter()
+        .filter_map(|r| {
+            let name = r.first().and_then(|v| v.as_str())?.to_string();
+            let data_type = r.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            Some((name, data_type))
+        })
+        .collect())
+}
+
 async fn ora_get_table_data(
     conn: Arc<Mutex<OraConnection>>,
     schema: String,
@@ -3107,6 +3522,7 @@ async fn ora_get_table_data(
     offset: i64,
     order_by: Option<String>,
     order_dir: Option<String>,
+    filters: Vec<ColumnFilter>,
 ) -> Result<TableDataResult, String> {
     ora_with(conn, move |c| {
         let kind = ora_object_kind(c, &schema, &table)?;
@@ -3117,7 +3533,19 @@ async fn ora_get_table_data(
         let limit = limit.clamp(1, 1000);
         let offset = offset.max(0);
 
-        let total = ora_scalar_i64(c, &format!("SELECT COUNT(*) FROM {qs}.{qt}")).unwrap_or(0);
+        let has_filters = filters.iter().any(|f| parse_filter(&f.value).is_some());
+        let where_sql = if has_filters {
+            let types = ora_filter_column_types(c, &schema, &table)?;
+            ora_filter_where(&filters, &types)?
+        } else {
+            String::new()
+        };
+
+        let total = ora_scalar_i64(
+            c,
+            &format!("SELECT COUNT(*) FROM {qs}.{qt}{where_sql}"),
+        )
+        .unwrap_or(0);
 
         let mut order_sql = String::new();
         if let Some(col) = order_by.filter(|c| !c.is_empty()) {
@@ -3134,11 +3562,11 @@ async fn ora_get_table_data(
         let page_sql = if editable {
             format!(
                 "SELECT t.*, ROWIDTOCHAR(t.ROWID) AS \"__postiexplorer_ctid\" \
-                 FROM {qs}.{qt} t{order_sql} OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
+                 FROM {qs}.{qt} t{where_sql}{order_sql} OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
             )
         } else {
             format!(
-                "SELECT * FROM {qs}.{qt}{order_sql} \
+                "SELECT * FROM {qs}.{qt}{where_sql}{order_sql} \
                  OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
             )
         };
@@ -3150,7 +3578,7 @@ async fn ora_get_table_data(
                 // No addressable ROWID (rare IOT/edge case): plain read-only page.
                 editable = false;
                 let fallback = format!(
-                    "SELECT * FROM {qs}.{qt}{order_sql} \
+                    "SELECT * FROM {qs}.{qt}{where_sql}{order_sql} \
                      OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
                 );
                 ora_query_rows(c, &fallback, &[]).map_err(|_| e)?
@@ -4301,6 +4729,81 @@ fn split_statements_oracle(sql: &str) -> Vec<String> {
         out.push(stmt);
     }
     out
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn parses_bare_and_operator_forms() {
+        assert!(matches!(parse_filter("abc"), Some(FilterExpr::Compare("=", v)) if v == "abc"));
+        assert!(matches!(parse_filter("'a b'"), Some(FilterExpr::Compare("=", v)) if v == "a b"));
+        assert!(matches!(parse_filter(">= 10"), Some(FilterExpr::Compare(">=", v)) if v == "10"));
+        assert!(matches!(parse_filter("!=x"), Some(FilterExpr::Compare("<>", v)) if v == "x"));
+        assert!(matches!(parse_filter("<> x"), Some(FilterExpr::Compare("<>", v)) if v == "x"));
+        assert!(matches!(parse_filter("= 5"), Some(FilterExpr::Compare("=", v)) if v == "5"));
+        assert!(parse_filter("").is_none());
+        assert!(parse_filter("=").is_none());
+    }
+
+    #[test]
+    fn parses_null_like_and_in() {
+        assert!(matches!(
+            parse_filter("null"),
+            Some(FilterExpr::IsNull(false))
+        ));
+        assert!(matches!(
+            parse_filter("is not null"),
+            Some(FilterExpr::IsNull(true))
+        ));
+        match parse_filter("like %foo%") {
+            Some(FilterExpr::Like {
+                pattern,
+                case_insensitive: false,
+                negate: false,
+            }) => assert_eq!(pattern, "%foo%"),
+            _ => panic!("expected LIKE"),
+        }
+        assert!(matches!(
+            parse_filter("ilike FOO"),
+            Some(FilterExpr::Like {
+                case_insensitive: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_filter("not like x"),
+            Some(FilterExpr::Like { negate: true, .. })
+        ));
+        assert!(matches!(parse_filter("%x%"), Some(FilterExpr::Like { .. })));
+        match parse_filter("in (1, 'a,b', null)") {
+            Some(FilterExpr::In { values, negate }) => {
+                assert!(!negate);
+                assert_eq!(values, vec!["1", "a,b", "null"]);
+            }
+            _ => panic!("expected IN"),
+        }
+        assert!(matches!(
+            parse_filter("not in (1)"),
+            Some(FilterExpr::In { negate: true, .. })
+        ));
+    }
+
+    #[test]
+    fn pg_casts_and_oracle_date_literals() {
+        assert_eq!(pg_filter_cast("integer"), Some("integer"));
+        assert_eq!(
+            pg_filter_cast("timestamp with time zone"),
+            Some("timestamptz")
+        );
+        assert_eq!(pg_filter_cast("ARRAY"), None);
+        assert_eq!(
+            ora_filter_literal("2026-01-02", "DATE"),
+            "TO_DATE('2026-01-02', 'YYYY-MM-DD')"
+        );
+        assert_eq!(ora_filter_literal("abc", "NUMBER"), "'abc'");
+    }
 }
 
 #[cfg(test)]

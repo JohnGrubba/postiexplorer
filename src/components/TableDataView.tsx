@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react";
-import { ChevronLeft, ChevronRight, Download, FileCode, Pencil, Plus, RefreshCw, Trash2, Upload } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, Download, FileCode, Filter, FilterX, Pencil, Plus, RefreshCw, Shrink, Trash2, Upload } from "lucide-react";
 import { deleteRows, getColumns, getTableData, insertRow, updateRow } from "../lib/api";
 import { buildCsv, downloadTextFile } from "../lib/download";
 import { exportTableSql } from "../lib/dump";
-import type { ColumnEntry, DbEngine, TableDataResult } from "../types";
+import type { ColumnEntry, ColumnFilter, DbEngine, TableDataResult } from "../types";
 import { EXPORT_MAX_ROWS } from "../types";
 import DataGrid from "./DataGrid";
 import RowEditorDialog, { type EditorValues } from "./RowEditorDialog";
@@ -33,6 +33,23 @@ function sameValue(original: unknown, next: string | null): boolean {
   return String(original) === next;
 }
 
+function filterKey(filters: Record<string, string>): string {
+  return JSON.stringify(
+    Object.entries(filters)
+      .filter(([, v]) => v.trim() !== "")
+      .sort(([a], [b]) => a.localeCompare(b)),
+  );
+}
+
+function toFilterList(filters: Record<string, string>): ColumnFilter[] {
+  return Object.entries(filters)
+    .filter(([, v]) => v.trim() !== "")
+    .map(([column, value]) => ({ column, value }));
+}
+
+const FIT_COLUMNS_KEY = "px.fitColumns";
+const FILTER_ROW_KEY = "px.showFilterRow";
+
 export default function TableDataView({ schema, table, engine }: Props) {
   const [data, setData] = useState<TableDataResult | null>(null);
   const [page, setPage] = useState(0);
@@ -52,12 +69,31 @@ export default function TableDataView({ schema, table, engine }: Props) {
   const [saving, setSaving] = useState(false);
   const [mutError, setMutError] = useState<string | null>(null);
 
-  async function load(p = page, ps = pageSize, ob = orderBy, od = orderDir) {
+  const [filters, setFilters] = useState<Record<string, string>>({});
+  const [showFilters, setShowFilters] = useState(() => localStorage.getItem(FILTER_ROW_KEY) !== "0");
+  const [fitColumns, setFitColumns] = useState(() => localStorage.getItem(FIT_COLUMNS_KEY) === "1");
+  const appliedFilters = useRef(filterKey({}));
+
+  useEffect(() => {
+    localStorage.setItem(FIT_COLUMNS_KEY, fitColumns ? "1" : "0");
+  }, [fitColumns]);
+  useEffect(() => {
+    localStorage.setItem(FILTER_ROW_KEY, showFilters ? "1" : "0");
+  }, [showFilters]);
+
+  async function load(
+    p = page,
+    ps = pageSize,
+    ob = orderBy,
+    od = orderDir,
+    fl = filters,
+  ) {
     if (!schema || !table) return;
+    appliedFilters.current = filterKey(fl);
     setLoading(true);
     setError(null);
     try {
-      const res = await getTableData(schema, table, ps, p * ps, ob, od);
+      const res = await getTableData(schema, table, ps, p * ps, ob, od, toFilterList(fl));
       setData(res);
       setSelected(new Set());
     } catch (e) {
@@ -65,6 +101,18 @@ export default function TableDataView({ schema, table, engine }: Props) {
     } finally {
       setLoading(false);
     }
+  }
+
+  function applyFilters() {
+    if (filterKey(filters) === appliedFilters.current) return;
+    setPage(0);
+    void load(0, pageSize, orderBy, orderDir, filters);
+  }
+
+  function clearFilters() {
+    setFilters({});
+    setPage(0);
+    void load(0, pageSize, orderBy, orderDir, {});
   }
 
   useEffect(() => {
@@ -79,7 +127,8 @@ export default function TableDataView({ schema, table, engine }: Props) {
     setShowDelete(false);
     setShowImport(false);
     setMutError(null);
-    if (schema && table) load(0, pageSize, null, null);
+    setFilters({});
+    if (schema && table) load(0, pageSize, null, null, {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [schema, table]);
 
@@ -100,6 +149,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
   const canUpdate = data?.can_update ?? false;
   const canDelete = data?.can_delete ?? false;
   const canEditRows = editable && (canUpdate || canDelete);
+  const activeFilters = toFilterList(filters);
   const addTitle = !data
     ? "Loading…"
     : !editable
@@ -268,7 +318,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
       let columns = data.columns;
       const PAGE = 1000;
       for (let off = 0; off < total; off += PAGE) {
-        const chunk = await getTableData(schema, table, Math.min(PAGE, total - off), off, orderBy, orderDir);
+        const chunk = await getTableData(schema, table, Math.min(PAGE, total - off), off, orderBy, orderDir, activeFilters);
         columns = chunk.columns;
         all.push(...chunk.rows);
         if (chunk.rows.length === 0) break;
@@ -311,7 +361,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-edge px-3 py-2">
-        <div className="min-w-0 flex-1 truncate font-mono text-[13px] text-slate-300">
+        <div className="min-w-[200px] flex-1 truncate font-mono text-[13px] text-slate-300">
           <span className="text-slate-500">{schema}.</span>
           <span className="font-semibold text-white">{table}</span>
           {data && <span className="ml-2 text-xs text-slate-500">{data.total.toLocaleString()} rows · {data.execution_ms} ms</span>}
@@ -329,6 +379,11 @@ export default function TableDataView({ schema, table, engine }: Props) {
             </span>
           )}
           {selected.size > 0 && <span className="ml-2 rounded-full bg-neon/15 px-2 py-0.5 text-[10px] font-semibold text-neon">{selected.size} selected</span>}
+          {activeFilters.length > 0 && (
+            <span className="ml-2 rounded-full bg-violet2/15 px-2 py-0.5 text-[10px] font-semibold text-violet-300" title={activeFilters.map((f) => `${f.column}: ${f.value}`).join("\n")}>
+              {activeFilters.length} filter{activeFilters.length === 1 ? "" : "s"}
+            </span>
+          )}
         </div>
         <button onClick={openInsert} disabled={!editable || !canInsert} title={addTitle} className={btn}>
           <Plus size={13} /> Add
@@ -389,6 +444,25 @@ export default function TableDataView({ schema, table, engine }: Props) {
         >
           <Upload size={13} /> Import
         </button>
+        <button
+          onClick={() => setShowFilters((v) => !v)}
+          title="Show the SQL Developer style filter row under the headers"
+          className={`${btn} ${showFilters ? "border-neon/40 text-neon" : ""}`}
+        >
+          <Filter size={13} /> Filter{activeFilters.length > 0 ? ` (${activeFilters.length})` : ""}
+        </button>
+        {activeFilters.length > 0 && (
+          <button onClick={clearFilters} title="Clear all column filters" className={btn}>
+            <FilterX size={13} /> Clear
+          </button>
+        )}
+        <button
+          onClick={() => setFitColumns((v) => !v)}
+          title="Shrink every column to its content width — long header names truncate"
+          className={`${btn} ${fitColumns ? "border-neon/40 text-neon" : ""}`}
+        >
+          <Shrink size={13} /> Fit
+        </button>
         <select
           value={pageSize}
           onChange={(e) => {
@@ -422,7 +496,20 @@ export default function TableDataView({ schema, table, engine }: Props) {
         orderBy={orderBy}
         orderDir={orderDir}
         onSort={toggleSort}
-        emptyHint={loading ? "Loading rows…" : editable ? "No rows in this table — use Add to insert one" : "No rows in this relation"}
+        emptyHint={
+          loading
+            ? "Loading rows…"
+            : activeFilters.length > 0
+              ? "No rows match the current filters"
+              : editable
+                ? "No rows in this table — use Add to insert one"
+                : "No rows in this relation"
+        }
+        compact={fitColumns}
+        filterRow={showFilters}
+        filters={filters}
+        onFilterChange={(col, value) => setFilters((f) => ({ ...f, [col]: value }))}
+        onApplyFilters={applyFilters}
         selectable={canEditRows}
         selected={selected}
         onToggleRow={toggleRow}

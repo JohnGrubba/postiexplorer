@@ -49,6 +49,7 @@ Or build locally — see [BUILD.md](BUILD.md).
 ## Screenshots
 
 ![connected database grid](screenshots/app-02-connected.png)
+![workspace tabs with filter row and fitted columns](screenshots/app-16-tabs-filter-fit.png)
 ![ER diagram](screenshots/app-11-er-diagram.png)
 ![insert row dialog](screenshots/app-12-row-editor.png)
 ![structure editing](screenshots/app-13-structure.png)
@@ -66,7 +67,8 @@ Or build locally — see [BUILD.md](BUILD.md).
 | **Connections** | Profiles (engine, host, port, user, password, database/service, sslmode) persisted to `localStorage` (`src/lib/profiles.ts`), managed in the sidebar's Connections tab; choose **PostgreSQL** or **Oracle** per profile; demo `Localhost` PostgreSQL profile seeded on first run; test-connection with latency + server version; detailed errors with SQLSTATE codes for PostgreSQL (e.g. `28P01`, `3D000`) and `ORA-xxxxx` codes for Oracle — never bare `db error` |
 | **Database picker** | PostgreSQL: leave the database empty to land on the `postgres` maintenance DB (`effectiveProfile` in `api.ts` + `conn_string` in `db.rs`), then switch databases from the sidebar without reconnecting manually (old connection id is closed, tree is refreshed); databases without `CONNECT` are shown disabled with `(no CONNECT)`. Oracle: a profile is bound to one service; the sidebar shows the connected **Service** instead of a picker |
 | **Explorer** | Schemas / tables / views / matviews / foreign tables with table filter, row estimates, sizes, and refresh; per-schema `+` button opens a create-table dialog (gated by `can_create`); lock icons + disabled rows for missing `USAGE` / `SELECT`; per-schema failure never wipes the whole tree. Oracle schemas are user schemas (`ALL_USERS`), tables/views/mviews come from `ALL_TABLES` / `ALL_VIEWS` / `ALL_MVIEWS` |
-| **Data** | Paginated grid (25 / 50 / 100 / 250 per page, server-side `LIMIT`/`OFFSET` for PostgreSQL, `OFFSET … FETCH NEXT` for Oracle), 3-state click-to-sort, totals + timing; checkbox multi-select with bulk delete (server cap: max 1000 rows); insert / edit / delete via `RowEditorDialog` with `NULL` / `DEFAULT` / `Value` modes per column, JSON validation and bool dropdowns (PostgreSQL addresses rows by **ctid**, Oracle by **ROWID** — both work without a PK; views/matviews are read-only with a badge); stale row id after `UPDATE` fails with "row no longer exists — please refresh" (expected); empty tables report columns so Add works; buttons gated up-front by `can_insert` / `can_update` / `can_delete` (`limited privileges` pill) |
+| **Workspace tabs** | SQL Developer-style document tabs above the grid: opening a table starts (or focuses) its own tab, so several tables stay open with independent page, sort, filter and scroll state; each table tab has **Data** / **Structure** sub-views; Query, ER Model, Server and Roles open as singleton tool tabs from the right-hand tab bar; tabs show schema-qualified names, close with `×`, and closing the active tab falls back to a neighbour. Tabs are cleared on disconnect / database switch; the first selectable table opens automatically after connecting |
+| **Data** | Paginated grid (25 / 50 / 100 / 250 per page, server-side `LIMIT`/`OFFSET` for PostgreSQL, `OFFSET … FETCH NEXT` for Oracle), 3-state click-to-sort, totals + timing; **SQL Developer style filter row** under the headers (`=`, `!=`/`<>`, `>`, `>=`, `<`, `<=`, bare value = equality, `like`/`ilike`/`not like`, `in (…)` / `not in`, `null` / `not null`, `%`/`_` wildcards), applied with Enter or on blur, filter-aware row counts + pagination + CSV export, and a **Fit** toggle that shrinks every column to its content width (header names truncate, both preferences persisted); checkbox multi-select with bulk delete (server cap: max 1000 rows); insert / edit / delete via `RowEditorDialog` with `NULL` / `DEFAULT` / `Value` modes per column, JSON validation and bool dropdowns (PostgreSQL addresses rows by **ctid**, Oracle by **ROWID** — both work without a PK; views/matviews are read-only with a badge); stale row id after `UPDATE` fails with "row no longer exists — please refresh" (expected); empty tables report columns so Add works; buttons gated up-front by `can_insert` / `can_update` / `can_delete` (`limited privileges` pill) |
 | **Structure (DDL)** | Columns, types, nullable, defaults, PK badges **plus full editing**: create table (sidebar dialog, single-column PK inlined / composite PK as table constraint), add column, rename column, alter type (PostgreSQL `USING col::type`, Oracle `MODIFY`), set/drop `NOT NULL` (Oracle `NULL`/`NOT NULL`), set/drop `DEFAULT` (Oracle uses `DEFAULT NULL`), drop column, drop table — all privilege-gated (`can_alter` / `can_drop`, views read-only); identifiers always double-quoted; type/default expressions validated (no `;`, NUL, comments or quotes in types; no statement chaining in defaults; PostgreSQL 63-char / Oracle 128-char table limits, 100-column cap) |
 | **Privileges** | `get_table_privileges` / `get_schema_privileges` surface as `editable` badges in Structure, `read-only` / `limited privileges` pills in Data, and disabled sidebar / dialog buttons — writes still fail server-side for bypass attempts (covered by a dedicated readonly-role live test on PostgreSQL). PostgreSQL checks catalog + role membership; Oracle checks `ALL_TAB_PRIVS`, `SESSION_ROLES`, `SESSION_PRIVS` and `SYS_CONTEXT('USERENV','ISDBA')` |
 | **ER Model** | Interactive diagram of all user tables + FK edges on a GPU-composited canvas edge layer (devicePixelRatio-crisp, geometric hit-testing): pan/zoom (25–220%), drag-to-arrange, fit-to-view, 4 auto-layouts (Auto `related` / Grid / By schema / Hub & spokes) with relayout, search across tables **and** columns, schema filter chips, click-to-isolate with dimming, click-to-copy table/column names, `+N more — show all` in compact mode, viewport culling + memoized nodes for large diagrams, SVG export + Mermaid copy (native save dialog on desktop); Oracle reads `ALL_CONSTRAINTS` / `ALL_CONS_COLUMNS` |
@@ -90,6 +92,7 @@ Or build locally — see [BUILD.md](BUILD.md).
 | Oracle user/role management | Planned (Roles tab hidden for Oracle) |
 | Oracle logical dump / restore | Planned (PostgreSQL-only today) |
 | Oracle wallet / TCPS settings UI | Planned (pass a full `(DESCRIPTION=…)` connect string today) |
+| Tab persistence across app restarts | Planned (tabs live in memory per session) |
 
 Extension points for these already exist (`FutureModule` in `src/types.ts`;
 modular command layer in `src-tauri/src/db.rs` — 34 thin `#[tauri::command]`
@@ -125,6 +128,11 @@ aware, comment-only filtered, max 100); `importRows` builds multi-row
 role management from `pg_roles` / `pg_auth_members` (`list_roles` carries
 `current_user` + `is_superuser` for gating; `CREATE/ALTER ROLE … WITH`
 built from fixed keywords with quoted names/literals; own-role drop guard);
+the data-grid filter row is parsed in Rust (`FilterExpr`: comparison, `LIKE`/
+`ILIKE`, `IN`, `NULL`) and folded into **both** the `COUNT(*)` and page
+queries with bound values — comparison parameters are `$n::text`-cast to the
+catalog type so numbers/dates compare correctly without text semantics —
+and unknown filter columns return a clear error;
 empty `profile.database` connects to the `postgres` maintenance DB.
 
 Backend details (Oracle): `oracledb` is Oracle's official **pure-Rust**
@@ -136,8 +144,11 @@ JSON/RAW to JSON; rows are **ROWID**-addressed (`ROWIDTOCHAR(ROWID)` on read,
 `CHARTOROWID(:n)` on write); catalog queries use `ALL_*` / `USER_*` /
 `SESSION_*` views (`ALL_TABLES`, `ALL_VIEWS`, `ALL_MVIEWS`, `ALL_TAB_COLUMNS`,
 `ALL_CONSTRAINTS`, `ALL_CONS_COLUMNS`, `ALL_TAB_PRIVS`, `SESSION_ROLES`,
-`SESSION_PRIVS`); every value is bound (`:1`, `:2`, …) and identifiers are
-double-quoted via `ora_quote_ident`; reads use `OFFSET … FETCH NEXT`; writes
+`SESSION_PRIVS`); catalog values are bound (`:1`, `:2`, …) and identifiers are
+double-quoted via `ora_quote_ident`; reads use `OFFSET … FETCH NEXT`; the
+data-grid filter row uses `TO_CHAR(col)` for `LIKE`/`ILIKE` and
+`TO_DATE`/`TO_TIMESTAMP` for ISO date input, with every user value quoted as
+a literal (`'` doubled) and identifiers quoted; writes
 commit explicitly (the driver has no autocommit flag); `importRows` runs one
 bound `INSERT` per row inside a single transaction; `get_table_ddl` uses
 `DBMS_METADATA.GET_DDL`; `split_statements_oracle` preserves anonymous
@@ -199,11 +210,12 @@ version when upgrading.
 
 ```
 src/                  React frontend
-  App.tsx             Profiles, connect/switch/disconnect, schema/table/tab state,
+  App.tsx             Profiles, connect/switch/disconnect, workspace tab state,
                       per-profile+db query persist key
   assets/logo.svg     App logo (header)
   components/         Header, Sidebar (+ engine-aware CreateTableDialog,
-                      Dump/Restore button → DumpDialog), DataGrid,
+                      Dump/Restore button → DumpDialog), DataGrid (filter row +
+                      content-fit column widths),
                       TableDataView (+ CsvImportDialog for CSV import, CSV + SQL
                       export buttons), RowEditorDialog, StructureView (+ ColumnDialog),
                       ErDiagramView, QueryView (multi-statement tabs, Open .sql),
@@ -262,9 +274,12 @@ Env overrides: `PG_HOST PG_PORT PG_USER PG_PASSWORD PG_DB` (defaults
 `localhost 5432 postgres postgres demo_db`).
 Reseed with `docker compose down -v && docker compose up -d`.
 
-`src-tauri/tests/live_db.rs` (13 tests) covers connect, empty-database picker
+`src-tauri/tests/live_db.rs` (14 tests) covers connect, empty-database picker
 flow, wrong-password (`28P01`) / wrong-database (`3D000`) errors, databases →
-schemas → tables → columns → paged/sorted rows → raw SQL → server info, ctid
+schemas → tables → columns → paged/sorted rows → raw SQL → server info, the
+data-grid filter row (equality, `like`/`ilike`, numeric comparison, `IN`,
+`null`/`not null`, combined filters, filtered totals and unknown-column
+errors), ctid
 CRUD on a PK-less temp table (insert, injection-as-literal, update, stale-ctid
 failure, default reset, bulk delete; views read-only), owner privilege flags,
 readonly-role gating (reads allowed, DDL/DML denied server-side), the full

@@ -1,6 +1,7 @@
 import type {
   BatchQueryResult,
   ColumnEntry,
+  ColumnFilter,
   ConnectionProfile,
   DatabaseEntry,
   ErModel,
@@ -108,8 +109,9 @@ export async function getTableData(
   offset: number,
   orderBy?: string | null,
   orderDir?: string | null,
+  filters: ColumnFilter[] = [],
 ): Promise<TableDataResult> {
-  if (!isTauri()) return mock.getTableData(schema, table, limit, offset, orderBy ?? undefined, orderDir ?? undefined);
+  if (!isTauri()) return mock.getTableData(schema, table, limit, offset, orderBy ?? undefined, orderDir ?? undefined, filters);
   return invoke<TableDataResult>("get_table_data", {
     connectionId,
     schema,
@@ -118,6 +120,7 @@ export async function getTableData(
     offset,
     orderBy: orderBy ?? null,
     orderDir: orderDir ?? null,
+    filters,
   });
 }
 

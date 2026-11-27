@@ -71,6 +71,187 @@ async fn connect_without_database_lands_on_postgres() {
 }
 
 #[tokio::test]
+async fn filter_row_applies_to_total_and_rows() {
+    use postiexplorer::models::ColumnFilter;
+    let state = DbState::default();
+    let id = db::open_connection(&state, profile())
+        .await
+        .expect("connect for filters");
+    let flt = |column: &str, value: &str| ColumnFilter {
+        column: column.into(),
+        value: value.into(),
+    };
+
+    // Equality / SQL Developer bare value.
+    let page = db::op_get_table_data_filtered(
+        &state,
+        &id,
+        "public",
+        "users",
+        1,
+        0,
+        Some("email".into()),
+        Some("ASC".into()),
+        &[flt("plan", "pro")],
+    )
+    .await
+    .expect("filter equality");
+    assert_eq!(page.total, 2, "two seeded pro users");
+    assert_eq!(page.rows.len(), 1, "limit applies after filtering");
+
+    // LIKE + ilike.
+    let page = db::op_get_table_data_filtered(
+        &state,
+        &id,
+        "public",
+        "users",
+        50,
+        0,
+        None,
+        None,
+        &[flt("email", "like %@eth.io")],
+    )
+    .await
+    .expect("filter like");
+    assert_eq!(page.total, 1);
+    assert_eq!(
+        page.rows[0][1].as_str().unwrap_or_default(),
+        "vitalik@eth.io"
+    );
+
+    let page = db::op_get_table_data_filtered(
+        &state,
+        &id,
+        "public",
+        "users",
+        50,
+        0,
+        None,
+        None,
+        &[flt("display_name", "ilike VITALIK")],
+    )
+    .await
+    .expect("filter ilike");
+    assert_eq!(page.total, 1);
+
+    // Numeric comparison and IN list.
+    let page = db::op_get_table_data_filtered(
+        &state,
+        &id,
+        "public",
+        "products",
+        50,
+        0,
+        None,
+        None,
+        &[flt("price_cents", ">= 5000")],
+    )
+    .await
+    .expect("filter numeric");
+    assert_eq!(page.total, 1, "only the 7999 product matches");
+
+    let page = db::op_get_table_data_filtered(
+        &state,
+        &id,
+        "public",
+        "products",
+        50,
+        0,
+        None,
+        None,
+        &[flt("sku", "in ('SKU-001', 'SKU-002')")],
+    )
+    .await
+    .expect("filter in");
+    assert_eq!(page.total, 2);
+
+    // NULL and combined filters.
+    let page = db::op_get_table_data_filtered(
+        &state,
+        &id,
+        "public",
+        "users",
+        50,
+        0,
+        None,
+        None,
+        &[flt("display_name", "not null")],
+    )
+    .await
+    .expect("filter not null");
+    assert_eq!(page.total, 3);
+
+    // Timestamp comparison goes through a typed cast, not text ordering.
+    let page = db::op_get_table_data_filtered(
+        &state,
+        &id,
+        "public",
+        "users",
+        50,
+        0,
+        None,
+        None,
+        &[flt("created_at", ">= 2020-01-01")],
+    )
+    .await
+    .expect("filter timestamp");
+    assert_eq!(page.total, 3);
+
+    // Filter values are bound, never interpolated.
+    let page = db::op_get_table_data_filtered(
+        &state,
+        &id,
+        "public",
+        "users",
+        50,
+        0,
+        None,
+        None,
+        &[flt("email", "'; DROP TABLE public.users;--")],
+    )
+    .await
+    .expect("filter injection attempt");
+    assert_eq!(page.total, 0);
+    let still_there = db::op_get_table_data(&state, &id, "public", "users", 50, 0, None, None)
+        .await
+        .expect("users table survived");
+    assert_eq!(still_there.total, 3);
+
+    let page = db::op_get_table_data_filtered(
+        &state,
+        &id,
+        "public",
+        "users",
+        50,
+        0,
+        None,
+        None,
+        &[flt("plan", "pro"), flt("email", "like %cardano%")],
+    )
+    .await
+    .expect("filter combined");
+    assert_eq!(page.total, 1);
+
+    // Unknown columns surface a clear error instead of a generic db error.
+    let err = db::op_get_table_data_filtered(
+        &state,
+        &id,
+        "public",
+        "users",
+        50,
+        0,
+        None,
+        None,
+        &[flt("no_such_column", "1")],
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("unknown column"), "got: {err}");
+
+    db::close_connection(&state, &id);
+}
+
+#[tokio::test]
 async fn test_connection_bad_database_fails() {
     let mut p = profile();
     p.database = "no_such_db_xyz".into();

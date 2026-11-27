@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { Braces, Info, Network, Table2, Users } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Braces, Info, Network, Table2, Terminal, Users, X } from "lucide-react";
 import Header from "./components/Header";
 import Sidebar from "./components/Sidebar";
 import TableDataView from "./components/TableDataView";
@@ -12,7 +12,25 @@ import ConnectionDialog from "./components/ConnectionDialog";
 import StatusBar from "./components/StatusBar";
 import { connect, disconnect, getConnectionId, listDatabases, listSchemas, listTables, testConnection } from "./lib/api";
 import { loadProfiles, saveProfiles, newProfile } from "./lib/profiles";
-import type { ConnectionProfile, DatabaseEntry, DbEngine, MainTab, SchemaEntry, TableEntry } from "./types";
+import type { ConnectionProfile, DatabaseEntry, DbEngine, SchemaEntry, TableEntry } from "./types";
+
+type TableView = "data" | "structure";
+type ToolKind = "query" | "er" | "info" | "roles";
+
+type WorkspaceTab =
+  | { id: string; kind: "table"; schema: string; table: string; view: TableView }
+  | { id: ToolKind; kind: ToolKind };
+
+const TOOL_TABS: { kind: ToolKind; label: string; icon: typeof Table2 }[] = [
+  { kind: "query", label: "Query", icon: Terminal },
+  { kind: "er", label: "ER Model", icon: Network },
+  { kind: "info", label: "Server", icon: Info },
+  { kind: "roles", label: "Roles", icon: Users },
+];
+
+function tableTabId(schema: string, table: string): string {
+  return `table:${schema}.${table}`;
+}
 
 export default function App() {
   const [profiles, setProfiles] = useState<ConnectionProfile[]>(() => loadProfiles());
@@ -31,13 +49,24 @@ export default function App() {
   const [tablesBySchema, setTablesBySchema] = useState<Record<string, TableEntry[]>>({});
   const [loadingTree, setLoadingTree] = useState(false);
 
-  const [schema, setSchema] = useState<string | null>(null);
-  const [table, setTable] = useState<string | null>(null);
-  const [tab, setTab] = useState<MainTab>("data");
+  // ── Workspace tabs: one per opened table, plus singleton tool views. ──
+  const [tabs, setTabs] = useState<WorkspaceTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  const [lastSelection, setLastSelection] = useState<{ schema: string; table: string } | null>(null);
+  const tabsRef = useRef<WorkspaceTab[]>(tabs);
+  useEffect(() => {
+    tabsRef.current = tabs;
+  }, [tabs]);
 
   const [dialog, setDialog] = useState<ConnectionProfile | null>(null);
 
   const active = useMemo(() => profiles.find((p) => p.id === activeId) ?? null, [profiles, activeId]);
+  const activeTab = useMemo(() => tabs.find((t) => t.id === activeTabId) ?? null, [tabs, activeTabId]);
+  const activeTableTab = activeTab?.kind === "table" ? activeTab : null;
+  // Context for the status bar / query starter: the active table tab, or the
+  // most recently opened table while a tool tab (Query, Server, …) is active.
+  const contextSchema = activeTableTab?.schema ?? lastSelection?.schema ?? null;
+  const contextTable = activeTableTab?.table ?? lastSelection?.table ?? null;
 
   useEffect(() => {
     saveProfiles(profiles);
@@ -63,7 +92,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function refreshTree() {
+  async function refreshTree(openFirst = false) {
     setLoadingTree(true);
     try {
       const s = await listSchemas();
@@ -86,15 +115,11 @@ export default function App() {
         }
       }
       setTablesBySchema(map);
-      if (!schema) {
+      if (openFirst && tabsRef.current.length === 0) {
         const all = Object.values(map).flat();
-        const firstSelectable = all.find((t) => t.can_select);
-        if (firstSelectable) {
-          setSchema(firstSelectable.schema);
-          setTable(firstSelectable.name);
-        } else if (all[0]) {
-          setSchema(all[0].schema);
-          setTable(all[0].name);
+        const first = all.find((t) => t.can_select) ?? all[0];
+        if (first) {
+          openTableTab(first.schema, first.name);
         }
       }
     } catch (e) {
@@ -104,10 +129,49 @@ export default function App() {
     }
   }
 
+  function openTableTab(schema: string, table: string) {
+    const id = tableTabId(schema, table);
+    setLastSelection({ schema, table });
+    setTabs((prev) =>
+      prev.some((t) => t.id === id)
+        ? prev
+        : [...prev, { id, kind: "table", schema, table, view: "data" }],
+    );
+    setActiveTabId(id);
+  }
+
+  function openToolTab(kind: ToolKind) {
+    if (kind === "roles" && uiEngine === "oracle") return;
+    setTabs((prev) => (prev.some((t) => t.id === kind) ? prev : [...prev, { id: kind, kind }]));
+    setActiveTabId(kind);
+  }
+
+  function closeTab(id: string) {
+    const index = tabs.findIndex((t) => t.id === id);
+    const next = tabs.filter((t) => t.id !== id);
+    setTabs(next);
+    if (activeTabId === id) {
+      const fallback = next[Math.min(index, next.length - 1)] ?? null;
+      setActiveTabId(fallback?.id ?? null);
+    }
+  }
+
+  function setTableView(id: string, view: TableView) {
+    setTabs((prev) => prev.map((t) => (t.id === id && t.kind === "table" ? { ...t, view } : t)));
+  }
+
+  function closeAllTabs() {
+    tabsRef.current = [];
+    setTabs([]);
+    setActiveTabId(null);
+    setLastSelection(null);
+  }
+
   async function handleConnect() {
     if (!active) return;
     setBusy(true);
     setError(null);
+    closeAllTabs();
     try {
       const t0 = performance.now();
       await connect(active);
@@ -121,9 +185,7 @@ export default function App() {
       } else {
         setCurrentDb(active.database.trim() !== "" ? active.database : "postgres");
       }
-      setSchema(null);
-      setTable(null);
-      await refreshTree();
+      await refreshTree(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setConnected(false);
@@ -144,16 +206,15 @@ export default function App() {
     }
     setSwitchingDb(true);
     setError(null);
+    closeAllTabs();
     try {
       const oldId = getConnectionId();
       await connect({ ...active, database: db });
       if (oldId) await disconnect(oldId).catch(() => {});
       setCurrentDb(db);
-      setSchema(null);
-      setTable(null);
       setSchemas([]);
       setTablesBySchema({});
-      await refreshTree();
+      await refreshTree(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -169,8 +230,7 @@ export default function App() {
     setCurrentDb(null);
     setSchemas([]);
     setTablesBySchema({});
-    setSchema(null);
-    setTable(null);
+    closeAllTabs();
   }
 
   // While connected, the UI must reflect the live connection's engine — not a
@@ -178,19 +238,19 @@ export default function App() {
   const uiEngine: DbEngine = connected ? (connectedEngine ?? "postgres") : (active?.engine ?? "postgres");
   const isOracle = uiEngine === "oracle";
   useEffect(() => {
-    if (isOracle && tab === "roles") setTab("data");
-  }, [isOracle, tab]);
-  const tabs: { id: MainTab; label: string; icon: typeof Table2 }[] = [
-    { id: "data", label: "Data", icon: Table2 },
-    { id: "structure", label: "Structure", icon: Braces },
-    { id: "er", label: "ER Model", icon: Network },
-    { id: "query", label: "Query", icon: Braces },
-    { id: "info", label: "Server", icon: Info },
-    ...(isOracle ? [] : [{ id: "roles" as MainTab, label: "Roles", icon: Users }]),
-  ];
+    if (isOracle) setTabs((prev) => prev.filter((t) => t.kind !== "roles"));
+  }, [isOracle]);
+
+  // Release a tab closed from outside the tab bar (Oracle hides Roles, table drop, …).
+  useEffect(() => {
+    if (activeTabId && !tabs.some((t) => t.id === activeTabId)) {
+      setActiveTabId(tabs[0]?.id ?? null);
+    }
+  }, [tabs, activeTabId]);
 
   // Query state (text, history, last result) is kept per profile + database.
   const queryPersistKey = `${activeId ?? "none"}::${currentDb ?? active?.database ?? "none"}`;
+  const toolTabs = TOOL_TABS.filter((t) => !(isOracle && t.kind === "roles"));
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-void text-slate-100">
@@ -229,8 +289,8 @@ export default function App() {
               switchingDb={switchingDb}
               schemas={schemas}
               tablesBySchema={tablesBySchema}
-              selectedSchema={schema}
-              selectedTable={table}
+              selectedSchema={activeTableTab?.schema ?? null}
+              selectedTable={activeTableTab?.table ?? null}
               loadingTree={loadingTree}
               onNew={() => setDialog(newProfile(uiEngine))}
               onDelete={(id) => {
@@ -239,64 +299,173 @@ export default function App() {
               }}
               onEdit={(p) => setActiveId(p.id)}
               onOpenSettings={(p) => setDialog(p)}
-              onSelectTable={(s, t) => {
-                setSchema(s);
-                setTable(t);
-                setTab("data");
-              }}
+              onSelectTable={openTableTab}
               onSwitchDatabase={handleSwitchDatabase}
-              onRefresh={refreshTree}
+              onRefresh={() => void refreshTree()}
             />
           </div>
 
           <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-void/60">
-            <div className="flex shrink-0 gap-1 border-b border-edge bg-panel px-2 py-1.5">
-              {tabs.map((t) => (
-                <button
-                  key={t.id}
-                  onClick={() => setTab(t.id)}
-                  className={`flex h-8 items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium transition ${
-                    tab === t.id ? "bg-gradient-to-r from-neon/20 to-violet2/20 text-white" : "text-slate-400 hover:bg-white/5 hover:text-slate-200"
-                  }`}
-                >
-                  <t.icon size={14} />
-                  {t.label}
-                </button>
-              ))}
-              <div className="flex-1" />
-              {schema && table && (tab === "data" || tab === "structure") && (
-                <div className="hidden items-center truncate px-2 font-mono text-xs text-slate-500 lg:flex">
-                  {schema}.{table}
-                </div>
-              )}
+            {/* Document tabs */}
+            <div className="flex shrink-0 items-center gap-1 border-b border-edge bg-panel px-2 py-1.5">
+              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+                {tabs.length === 0 && <span className="px-2 text-xs text-slate-600">No open tabs</span>}
+                {tabs.map((t) => {
+                  const isActive = t.id === activeTabId;
+                  const meta =
+                    t.kind === "table"
+                      ? { label: t.table, icon: Table2, title: `${t.schema}.${t.table}` }
+                      : (() => {
+                          const tool = TOOL_TABS.find((x) => x.kind === t.kind) ?? TOOL_TABS[0];
+                          return { label: tool.label, icon: tool.icon, title: tool.label };
+                        })();
+                  const Icon = meta.icon;
+                  return (
+                    <div
+                      key={t.id}
+                      className={`flex h-8 shrink-0 items-center gap-1 rounded-lg border pl-2.5 pr-1 text-[13px] transition ${
+                        isActive
+                          ? "border-neon/40 bg-gradient-to-r from-neon/20 to-violet2/20 text-white"
+                          : "border-transparent text-slate-400 hover:bg-white/5 hover:text-slate-200"
+                      }`}
+                    >
+                      <button
+                        onClick={() => setActiveTabId(t.id)}
+                        title={meta.title}
+                        className="flex min-w-0 items-center gap-1.5"
+                      >
+                        <Icon size={14} className="shrink-0" />
+                        <span className="max-w-[180px] truncate">
+                          {t.kind === "table" ? (
+                            <>
+                              <span className="font-normal text-slate-500">{t.schema}.</span>
+                              {t.table}
+                            </>
+                          ) : (
+                            meta.label
+                          )}
+                        </span>
+                      </button>
+                      <button
+                        onClick={() => closeTab(t.id)}
+                        title="Close tab"
+                        className="grid h-5 w-5 shrink-0 place-items-center rounded text-slate-500 hover:bg-white/10 hover:text-white"
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="flex shrink-0 items-center gap-1 border-l border-edge pl-2">
+                {toolTabs.map((tool) => (
+                  <button
+                    key={tool.kind}
+                    onClick={() => openToolTab(tool.kind)}
+                    title={`Open ${tool.label}`}
+                    className={`grid h-8 w-8 place-items-center rounded-lg border transition ${
+                      activeTabId === tool.kind
+                        ? "border-neon/40 bg-neon/10 text-neon"
+                        : "border-transparent text-slate-500 hover:bg-white/5 hover:text-slate-200"
+                    }`}
+                  >
+                    <tool.icon size={15} />
+                  </button>
+                ))}
+              </div>
             </div>
 
-            <div className="flex min-h-0 flex-1 overflow-hidden">
-              {tab === "data" && <TableDataView schema={schema} table={table} engine={uiEngine} />}
-              {tab === "structure" && (
-                <StructureView
-                  schema={schema}
-                  table={table}
-                  engine={uiEngine}
-                  tableKind={schema && table ? tablesBySchema[schema]?.find((t) => t.name === table)?.kind : undefined}
-                  onRefreshTables={refreshTree}
-                  onTableDropped={() => {
-                    setSchema(null);
-                    setTable(null);
-                    setTab("data");
-                  }}
-                />
-              )}
-              {tab === "er" && <ErDiagramView key={currentDb ?? "none"} connected={connected} />}
-              {/* Keep the query editor mounted while hidden so selecting another
-                  table (which hops to the Data tab) never wipes its state. */}
-              <div className={tab === "query" ? "flex min-h-0 flex-1 overflow-hidden" : "hidden"}>
-                <QueryView persistKey={queryPersistKey} schema={schema} table={table} engine={uiEngine} />
+            {/* Table sub-views (Data / Structure) for the active table tab */}
+            {activeTableTab && (
+              <div className="flex shrink-0 items-center gap-1 border-b border-edge bg-panel px-2 py-1">
+                {(["data", "structure"] as const).map((view) => (
+                  <button
+                    key={view}
+                    onClick={() => setTableView(activeTableTab.id, view)}
+                    className={`flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition ${
+                      activeTableTab.view === view
+                        ? "bg-white/10 text-white"
+                        : "text-slate-400 hover:bg-white/5 hover:text-slate-200"
+                    }`}
+                  >
+                    {view === "data" ? <Table2 size={13} /> : <Braces size={13} />}
+                    {view === "data" ? "Data" : "Structure"}
+                  </button>
+                ))}
+                <div className="flex-1" />
+                <div className="hidden items-center truncate px-2 font-mono text-xs text-slate-500 lg:flex">
+                  {activeTableTab.schema}.{activeTableTab.table}
+                </div>
               </div>
-              {tab === "info" && (
-                <InfoView key={currentDb ?? "none"} connected={connected} engine={uiEngine} />
+            )}
+
+            <div className="flex min-h-0 flex-1 overflow-hidden">
+              {tabs.length === 0 && (
+                <div className="grid flex-1 place-items-center p-8">
+                  <div className="max-w-sm text-center">
+                    <div className="text-sm font-semibold text-slate-200">Nothing open</div>
+                    <div className="mt-1 text-[13px] text-slate-500">
+                      Pick a table from the explorer to open it in a new tab — every table keeps its own tab, filters and scroll position.
+                    </div>
+                  </div>
+                </div>
               )}
-              {tab === "roles" && !isOracle && <RolesView key={currentDb ?? "none"} connected={connected} />}
+              {tabs.map((t) => {
+                const visible = t.id === activeTabId;
+                const cls = visible ? "flex min-h-0 flex-1 overflow-hidden" : "hidden";
+                if (t.kind === "table") {
+                  return (
+                    <div key={t.id} className={cls}>
+                      {/* Both sub-views stay mounted so filter/sort/scroll state
+                          and loaded structure survive Data ↔ Structure switches. */}
+                      <div className={t.view === "data" ? "flex min-h-0 flex-1 overflow-hidden" : "hidden"}>
+                        <TableDataView schema={t.schema} table={t.table} engine={uiEngine} />
+                      </div>
+                      <div className={t.view === "structure" ? "flex min-h-0 flex-1 overflow-hidden" : "hidden"}>
+                        <StructureView
+                          schema={t.schema}
+                          table={t.table}
+                          engine={uiEngine}
+                          tableKind={tablesBySchema[t.schema]?.find((x) => x.name === t.table)?.kind}
+                          onRefreshTables={() => void refreshTree()}
+                          onTableDropped={() => closeTab(t.id)}
+                        />
+                      </div>
+                    </div>
+                  );
+                }
+                if (t.kind === "query") {
+                  return (
+                    <div key={t.id} className={cls}>
+                      <QueryView
+                        persistKey={queryPersistKey}
+                        schema={contextSchema}
+                        table={contextTable}
+                        engine={uiEngine}
+                      />
+                    </div>
+                  );
+                }
+                if (t.kind === "er") {
+                  return (
+                    <div key={t.id} className={cls}>
+                      <ErDiagramView key={currentDb ?? "none"} connected={connected} />
+                    </div>
+                  );
+                }
+                if (t.kind === "info") {
+                  return (
+                    <div key={t.id} className={cls}>
+                      <InfoView key={currentDb ?? "none"} connected={connected} engine={uiEngine} />
+                    </div>
+                  );
+                }
+                return (
+                  <div key={t.id} className={cls}>
+                    {!isOracle && <RolesView key={currentDb ?? "none"} connected={connected} />}
+                  </div>
+                );
+              })}
             </div>
           </main>
         </div>
@@ -304,8 +473,8 @@ export default function App() {
         <StatusBar
           connected={connected}
           database={currentDb}
-          schema={schema}
-          table={table}
+          schema={activeTableTab?.schema ?? null}
+          table={activeTableTab?.table ?? null}
           latency={latency}
           engine={uiEngine}
         />

@@ -1,6 +1,7 @@
 import type {
   BatchQueryResult,
   ColumnEntry,
+  ColumnFilter,
   ConnectionProfile,
   DatabaseEntry,
   ErModel,
@@ -165,6 +166,76 @@ function mockDefault(col: ColumnEntry): unknown {
   return null;
 }
 
+/** Minimal browser-dev filter evaluation (the Rust backend does the real work). */
+function matchesMockFilters(row: unknown[], names: string[], filters: ColumnFilter[]): boolean {
+  for (const f of filters) {
+    const raw = f.value.trim();
+    if (!raw) continue;
+    const idx = names.indexOf(f.column);
+    if (idx < 0) continue;
+    const actual = row[idx];
+    const text = actual === null || actual === undefined ? "NULL" : String(actual);
+    const lower = raw.toLowerCase();
+    if (lower === "null" || lower === "is null") {
+      if (actual !== null && actual !== undefined) return false;
+      continue;
+    }
+    if (lower === "not null" || lower === "is not null") {
+      if (actual === null || actual === undefined) return false;
+      continue;
+    }
+    const like = /^(not\s+)?(i?like)\s+(.*)$/i.exec(raw);
+    if (like) {
+      const pattern = like[3].replace(/^'|'$/g, "");
+      const rx = new RegExp(
+        `^${pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/%/g, ".*").replace(/_/g, ".")}$`,
+        like[2].toLowerCase() === "ilike" ? "i" : "",
+      );
+      const ok = rx.test(text);
+      if (like[1] ? ok : !ok) return false;
+      continue;
+    }
+    const cmp = /^(>=|<=|<>|!=|=|>|<)\s*(.*)$/.exec(raw);
+    if (cmp) {
+      const op = cmp[1] === "!=" ? "<>" : cmp[1];
+      const want = cmp[2].replace(/^'|'$/g, "");
+      const a = Number(text);
+      const b = Number(want);
+      const useNum = !Number.isNaN(a) && !Number.isNaN(b);
+      const cmpRes = useNum
+        ? a === b ? 0 : a < b ? -1 : 1
+        : text === want ? 0 : text < want ? -1 : 1;
+      const ok =
+        op === "=" ? cmpRes === 0
+        : op === "<>" ? cmpRes !== 0
+        : op === ">" ? cmpRes > 0
+        : op === ">=" ? cmpRes >= 0
+        : op === "<" ? cmpRes < 0
+        : cmpRes <= 0;
+      if (!ok) return false;
+      continue;
+    }
+    if (/^not\s+in\s*\(/i.test(raw) || /^in\s*\(/i.test(raw)) {
+      const negate = /^not/i.test(raw);
+      const inner = raw.slice(raw.indexOf("(") + 1, raw.lastIndexOf(")"));
+      const values = inner.split(",").map((v) => v.trim().replace(/^'|'$/g, ""));
+      const has = values.includes(text);
+      if (negate ? has : !has) return false;
+      continue;
+    }
+    const pattern = raw.replace(/^'|'$/g, "");
+    if (pattern.includes("%") || pattern.includes("_")) {
+      const rx = new RegExp(
+        `^${pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/%/g, ".*").replace(/_/g, ".")}$`,
+      );
+      if (!rx.test(text)) return false;
+    } else if (text !== pattern) {
+      return false;
+    }
+  }
+  return true;
+}
+
 const MOCK_ROWS: Record<string, unknown[][]> = {
   users: [
     ["9b1a…01", "vitalik@eth.io", "vitalik", "pro", "2026-09-01 12:00"],
@@ -288,6 +359,7 @@ export const mock = {
     offset: number,
     orderBy?: string,
     orderDir?: string,
+    filters: ColumnFilter[] = [],
   ): Promise<TableDataResult> {
     await delay(180);
     const cols = columnsForEngine(table);
@@ -295,21 +367,23 @@ export const mock = {
     const types = cols.map((c) => c.data_type);
     const editable = !VIEW_TABLES.has(table);
     const primary_keys = cols.filter((c) => c.is_primary).map((c) => c.name);
+    const store = MOCK_ROWS[table] ?? [];
     // Work on indices so ctids stay stable under sorting/paging.
-    let indices = (MOCK_ROWS[table] ?? []).map((_, i) => i);
+    let indices = store
+      .map((_, i) => i)
+      .filter((i) => matchesMockFilters(store[i], names, filters));
     if (orderBy) {
       const idx = names.indexOf(orderBy);
       if (idx >= 0) {
         indices.sort((a, b) => {
-          const av = String((MOCK_ROWS[table] ?? [])[a][idx]);
-          const bv = String((MOCK_ROWS[table] ?? [])[b][idx]);
+          const av = String(store[a][idx]);
+          const bv = String(store[b][idx]);
           return orderDir === "DESC" ? (av < bv ? 1 : -1) : av > bv ? 1 : -1;
         });
       }
     }
     const total = indices.length;
     const pageIdx = indices.slice(offset, offset + limit);
-    const store = MOCK_ROWS[table] ?? [];
     return {
       columns: names,
       column_types: types,

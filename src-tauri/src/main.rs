@@ -70,8 +70,9 @@ async fn get_table_data(
     offset: i64,
     order_by: Option<String>,
     order_dir: Option<String>,
+    filters: Option<Vec<ColumnFilter>>,
 ) -> Result<TableDataResult, String> {
-    db::op_get_table_data(
+    db::op_get_table_data_filtered(
         &state,
         &connection_id,
         &schema,
@@ -80,6 +81,7 @@ async fn get_table_data(
         offset,
         order_by,
         order_dir,
+        &filters.unwrap_or_default(),
     )
     .await
 }

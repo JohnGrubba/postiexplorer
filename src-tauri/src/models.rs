@@ -66,6 +66,18 @@ pub struct ColumnEntry {
     pub is_primary: bool,
 }
 
+/// One data-grid filter-row entry.
+///
+/// `value` accepts SQL Developer style expressions:
+/// `= 5`, `> 10`, `like %foo%`, `ilike %foo%`, `in (1, 2, 3)`, `null`,
+/// `not null`, or a bare value (equality). A bare value containing `%` or
+/// `_` is treated as a `LIKE` pattern.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ColumnFilter {
+    pub column: String,
+    pub value: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct TableDataResult {
     pub columns: Vec<String>,

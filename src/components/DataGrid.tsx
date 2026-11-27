@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, ChevronsUpDown } from "lucide-react";
 
 interface Props {
@@ -17,6 +17,28 @@ interface Props {
   onToggleAll?: (selectAll: boolean) => void;
   // Per-row action buttons (edit/delete) rendered in a trailing column
   actions?: (rowIndex: number) => ReactNode;
+  // Shrink every column to its content width; the header name truncates.
+  compact?: boolean;
+  // SQL Developer style filter row under the header.
+  filterRow?: boolean;
+  filters?: Record<string, string>;
+  onFilterChange?: (col: string, value: string) => void;
+  onApplyFilters?: () => void;
+}
+
+const MONO_FONT = "12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+const NULL_FONT = "11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+
+let measureCanvas: HTMLCanvasElement | null = null;
+
+/** Width of `text` in the grid's cell font (0 when there is no DOM). */
+function textWidth(text: string, font: string): number {
+  if (typeof document === "undefined") return text.length * 7;
+  if (!measureCanvas) measureCanvas = document.createElement("canvas");
+  const ctx = measureCanvas.getContext("2d");
+  if (!ctx) return text.length * 7;
+  ctx.font = font;
+  return ctx.measureText(text).width;
 }
 
 function cell(v: unknown): string {
@@ -40,12 +62,48 @@ export default function DataGrid({
   onToggleRow,
   onToggleAll,
   actions,
+  compact,
+  filterRow,
+  filters,
+  onFilterChange,
+  onApplyFilters,
 }: Props) {
+  // Content-only widths (header names are deliberately excluded so long
+  // column names do not widen the grid — they truncate instead).
+  const colWidths = useMemo(() => {
+    if (!compact || columns.length === 0) return null;
+    return columns.map((_, ci) => {
+      let width = 40;
+      for (const r of rows) {
+        const v = r[ci];
+        const isNull = v === null || v === undefined;
+        const px = textWidth(cell(v), isNull ? NULL_FONT : MONO_FONT) + (isNull ? 18 : 26);
+        if (px > width) width = px;
+      }
+      return Math.min(420, Math.max(filterRow ? 88 : 48, Math.ceil(width)));
+    });
+  }, [columns, rows, compact, filterRow]);
+
   if (columns.length === 0) return <div className="p-6 text-center text-sm text-slate-500">{emptyHint ?? "No columns"}</div>;
   const allSelected = selectable && rows.length > 0 && rows.every((_, i) => selected?.has(i));
+  const selectWidth = selectable ? 36 : 0;
+  const actionsWidth = actions ? 80 : 0;
+  const totalWidth = colWidths ? colWidths.reduce((a, b) => a + b, 0) + selectWidth + actionsWidth : undefined;
   return (
     <div className={`min-h-0 flex-1 overflow-auto ${maxHeightClass ?? ""}`}>
-      <table className="w-full border-collapse text-[13px]">
+      <table
+        className={`border-collapse text-[13px] ${colWidths ? "table-fixed" : "w-full"}`}
+        style={totalWidth ? { width: `${totalWidth}px` } : undefined}
+      >
+        {colWidths && (
+          <colgroup>
+            {selectable && <col style={{ width: `${selectWidth}px` }} />}
+            {colWidths.map((w, i) => (
+              <col key={columns[i]} style={{ width: `${w}px` }} />
+            ))}
+            {actions && <col style={{ width: `${actionsWidth}px` }} />}
+          </colgroup>
+        )}
         <thead className="sticky top-0 z-10">
           <tr>
             {selectable && (
@@ -65,19 +123,20 @@ export default function DataGrid({
                 <th
                   key={c}
                   onClick={() => onSort?.(c)}
-                  className={`whitespace-nowrap border-b border-edge bg-panel2 px-3 py-2 text-left font-semibold text-slate-200 ${
+                  title={c}
+                  className={`whitespace-nowrap overflow-hidden border-b border-edge bg-panel2 px-3 py-2 text-left font-semibold text-slate-200 ${
                     onSort ? "cursor-pointer select-none hover:text-white" : ""
                   }`}
                 >
-                  <span className="inline-flex items-center gap-1">
-                    <span className="max-w-[220px] truncate">{c}</span>
+                  <span className="inline-flex max-w-full min-w-0 items-center gap-1">
+                    <span className={`inline-block truncate ${compact ? "max-w-full" : "max-w-[220px]"}`}>{c}</span>
                     {onSort &&
                       (active ? (
-                        orderDir === "DESC" ? <ArrowDown size={12} className="text-neon" /> : <ArrowUp size={12} className="text-neon" />
+                        orderDir === "DESC" ? <ArrowDown size={12} className="shrink-0 text-neon" /> : <ArrowUp size={12} className="shrink-0 text-neon" />
                       ) : (
-                        <ChevronsUpDown size={12} className="text-slate-600" />
+                        <ChevronsUpDown size={12} className="shrink-0 text-slate-600" />
                       ))}
-                    {columnTypes?.[i] && (
+                    {!compact && columnTypes?.[i] && (
                       <span className="rounded bg-white/5 px-1 font-mono text-[10px] font-normal text-slate-500">{columnTypes[i]}</span>
                     )}
                   </span>
@@ -86,6 +145,32 @@ export default function DataGrid({
             })}
             {actions && <th className="w-20 border-b border-edge bg-panel2 px-2 py-2 text-right font-semibold text-slate-500">Row</th>}
           </tr>
+          {filterRow && (
+            <tr>
+              {selectable && <th className="border-b border-edge bg-panel2" />}
+              {columns.map((c) => (
+                <th key={`filter-${c}`} className="border-b border-edge bg-panel2 px-1 py-1">
+                  <input
+                    value={filters?.[c] ?? ""}
+                    onChange={(e) => onFilterChange?.(c, e.target.value)}
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        onApplyFilters?.();
+                      }
+                    }}
+                    onBlur={() => onApplyFilters?.()}
+                    spellCheck={false}
+                    placeholder="filter"
+                    title="=, !=, >, <, >=, <=, like %x%, ilike %x%, not like, in (a, b), null, not null"
+                    className="h-6 w-full min-w-0 rounded border border-edge bg-void px-1.5 font-mono text-[11px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-neon/60"
+                  />
+                </th>
+              ))}
+              {actions && <th className="border-b border-edge bg-panel2" />}
+            </tr>
+          )}
         </thead>
         <tbody>
           {rows.map((r, ri) => {
@@ -109,7 +194,10 @@ export default function DataGrid({
                 {r.map((v, ci) => {
                   const isNull = v === null || v === undefined;
                   return (
-                    <td key={ci} className="max-w-[320px] truncate px-3 py-1.5 text-slate-300">
+                    <td
+                      key={ci}
+                      className={`truncate px-3 py-1.5 text-slate-300 ${compact ? "" : "max-w-[320px]"}`}
+                    >
                       <span className={isNull ? "rounded bg-white/5 px-1 font-mono text-[11px] text-slate-600" : "font-mono text-[12.5px]"}>
                         {cell(v)}
                       </span>
