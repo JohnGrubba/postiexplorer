@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, ChevronsUpDown } from "lucide-react";
 
 interface Props {
@@ -24,6 +24,8 @@ interface Props {
   filters?: Record<string, string>;
   onFilterChange?: (col: string, value: string) => void;
   onApplyFilters?: () => void;
+  /** Persist manually dragged column widths under this localStorage key. */
+  widthStorageKey?: string;
 }
 
 const MONO_FONT = "12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
@@ -67,7 +69,46 @@ export default function DataGrid({
   filters,
   onFilterChange,
   onApplyFilters,
+  widthStorageKey,
 }: Props) {
+  const [manualWidths, setManualWidths] = useState<Record<string, number>>(() => {
+    if (!widthStorageKey) return {};
+    try {
+      const raw = localStorage.getItem(widthStorageKey);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+      if (parsed && typeof parsed === "object") {
+        const clean: Record<string, number> = {};
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof v === "number" && Number.isFinite(v)) clean[k] = v;
+        }
+        return clean;
+      }
+    } catch {
+      /* ignore corrupt storage */
+    }
+    return {};
+  });
+
+  // Persist dragged widths per table.
+  useEffect(() => {
+    if (!widthStorageKey) return;
+    try {
+      if (Object.keys(manualWidths).length === 0) localStorage.removeItem(widthStorageKey);
+      else localStorage.setItem(widthStorageKey, JSON.stringify(manualWidths));
+    } catch {
+      /* storage unavailable */
+    }
+  }, [manualWidths, widthStorageKey]);
+
+  // Toggling Fit starts from content-sized columns again.
+  const prevCompact = useRef(compact);
+  useEffect(() => {
+    if (prevCompact.current !== compact) {
+      prevCompact.current = compact;
+      setManualWidths({});
+    }
+  }, [compact]);
+
   // Content-only widths (header names are deliberately excluded so long
   // column names do not widen the grid — they truncate instead).
   const colWidths = useMemo(() => {
@@ -84,21 +125,63 @@ export default function DataGrid({
     });
   }, [columns, rows, compact, filterRow]);
 
+  const hasManual = Object.keys(manualWidths).length > 0;
+  const widths = useMemo(() => {
+    if (!hasManual) return colWidths;
+    return columns.map((c, i) => Math.round(manualWidths[c] ?? colWidths?.[i] ?? 160));
+  }, [hasManual, manualWidths, columns, colWidths]);
+
+  /** Freeze the current rendered widths, then drag one column. */
+  function startColumnResize(e: ReactPointerEvent<HTMLElement>, column: string) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const table = e.currentTarget.closest("table");
+    const ths = table?.querySelectorAll<HTMLTableCellElement>("thead tr:first-child th");
+    const offset = selectable ? 1 : 0;
+    const snapshot: Record<string, number> = {};
+    columns.forEach((c, i) => {
+      const el = ths?.[i + offset];
+      snapshot[c] = Math.max(40, Math.round(el ? el.getBoundingClientRect().width : (widths?.[i] ?? 160)));
+    });
+    const startX = e.clientX;
+    const startWidth = snapshot[column] ?? 160;
+    const body = document.body;
+    const prevCursor = body.style.cursor;
+    const prevSelect = body.style.userSelect;
+    body.style.cursor = "col-resize";
+    body.style.userSelect = "none";
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.max(48, Math.min(800, startWidth + (ev.clientX - startX)));
+      setManualWidths({ ...snapshot, [column]: Math.round(next) });
+    };
+    const finish = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      body.style.cursor = prevCursor;
+      body.style.userSelect = prevSelect;
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  }
+
   if (columns.length === 0) return <div className="p-6 text-center text-sm text-slate-500">{emptyHint ?? "No columns"}</div>;
   const allSelected = selectable && rows.length > 0 && rows.every((_, i) => selected?.has(i));
   const selectWidth = selectable ? 36 : 0;
   const actionsWidth = actions ? 80 : 0;
-  const totalWidth = colWidths ? colWidths.reduce((a, b) => a + b, 0) + selectWidth + actionsWidth : undefined;
+  const totalWidth = widths ? widths.reduce((a, b) => a + b, 0) + selectWidth + actionsWidth : undefined;
   return (
     <div className={`min-h-0 flex-1 overflow-auto ${maxHeightClass ?? ""}`}>
       <table
-        className={`border-collapse text-[13px] ${colWidths ? "table-fixed" : "w-full"}`}
+        className={`border-collapse text-[13px] ${widths ? "table-fixed" : "w-full"}`}
         style={totalWidth ? { width: `${totalWidth}px` } : undefined}
       >
-        {colWidths && (
+        {widths && (
           <colgroup>
             {selectable && <col style={{ width: `${selectWidth}px` }} />}
-            {colWidths.map((w, i) => (
+            {widths.map((w, i) => (
               <col key={columns[i]} style={{ width: `${w}px` }} />
             ))}
             {actions && <col style={{ width: `${actionsWidth}px` }} />}
@@ -124,7 +207,7 @@ export default function DataGrid({
                   key={c}
                   onClick={() => onSort?.(c)}
                   title={c}
-                  className={`whitespace-nowrap overflow-hidden border-b border-edge bg-panel2 px-3 py-2 text-left font-semibold text-slate-200 ${
+                  className={`relative whitespace-nowrap overflow-hidden border-b border-edge bg-panel2 px-3 py-2 text-left font-semibold text-slate-200 ${
                     onSort ? "cursor-pointer select-none hover:text-white" : ""
                   }`}
                 >
@@ -139,6 +222,22 @@ export default function DataGrid({
                     {!compact && columnTypes?.[i] && (
                       <span className="rounded bg-white/5 px-1 font-mono text-[10px] font-normal text-slate-500">{columnTypes[i]}</span>
                     )}
+                  </span>
+                  <span
+                    role="separator"
+                    aria-orientation="vertical"
+                    title="Drag to resize column · double-click to reset all column widths"
+                    onPointerDown={(e) => startColumnResize(e, c)}
+                    onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setManualWidths({});
+                    }}
+                    style={{ touchAction: "none" }}
+                    className="group absolute right-0 top-0 z-10 flex h-full w-1.5 cursor-col-resize items-center justify-center"
+                  >
+                    <span className="h-full w-px bg-transparent transition-colors group-hover:bg-neon/70" />
                   </span>
                 </th>
               );

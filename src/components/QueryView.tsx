@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { Download, FolderOpen, History, Play, Trash2 } from "lucide-react";
 import { executeSqlBatch } from "../lib/api";
 import { buildCsv, downloadTextFile } from "../lib/download";
+import { useResizable } from "../lib/useResizable";
 import type { BatchQueryResult, DbEngine, QueryResult } from "../types";
 import DataGrid from "./DataGrid";
+import ResizeHandle from "./ResizeHandle";
 
 const SAMPLE = `SELECT u.display_name, u.email, count(o.id) AS orders
 FROM public.users u
@@ -120,6 +122,23 @@ export default function QueryView({
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<string[]>([]);
+
+  // Editor height and history width are draggable and persisted.
+  const editorResize = useResizable({
+    storageKey: "px.queryEditorHeight",
+    defaultSize: 150,
+    min: 80,
+    max: 560,
+    axis: "y",
+  });
+  const historyResize = useResizable({
+    storageKey: "px.queryHistoryWidth",
+    defaultSize: 220,
+    min: 150,
+    max: 420,
+    axis: "x",
+    invert: true,
+  });
 
   // ── per-connection persistence ──
   const keyRef = useRef(persistKey);
@@ -274,9 +293,11 @@ export default function QueryView({
           if ((e.ctrlKey || e.metaKey) && e.key === "Enter") run();
         }}
         spellCheck={false}
-        className="h-[150px] w-full shrink-0 resize-none border-b border-edge bg-void p-3 font-mono text-[13px] leading-relaxed text-slate-100 outline-none placeholder:text-slate-600 focus:bg-void"
+        style={{ height: editorResize.size }}
+        className="w-full shrink-0 resize-none bg-void p-3 font-mono text-[13px] leading-relaxed text-slate-100 outline-none placeholder:text-slate-600 focus:bg-void"
         placeholder={engine === "oracle" ? "SELECT * FROM \"SCOTT\".\"EMP\" FETCH FIRST 50 ROWS ONLY;" : "SELECT * FROM public.users LIMIT 50;"}
       />
+      <ResizeHandle axis="y" onPointerDown={editorResize.startDrag} onDoubleClick={editorResize.reset} title="Drag to resize the editor · double-click to reset" />
 
       {error && <div className="shrink-0 border-b border-red-500/30 bg-red-500/10 px-3 py-2 font-mono text-xs text-red-300">{error}</div>}
 
@@ -312,31 +333,44 @@ export default function QueryView({
               ))}
             </div>
           )}
-          <DataGrid columns={active?.columns ?? []} rows={active?.rows ?? []} emptyHint={batch ? "Query returned no rows" : "Run a query to see results"} />
+          <DataGrid
+            columns={active?.columns ?? []}
+            rows={active?.rows ?? []}
+            emptyHint={batch ? "Query returned no rows" : "Run a query to see results"}
+            widthStorageKey="px.queryResultColWidths"
+          />
         </div>
-        <div className="hidden w-[220px] shrink-0 flex-col overflow-hidden border-l border-edge bg-panel md:flex">
-          <div className="flex shrink-0 items-center gap-1.5 border-b border-edge px-3 py-2 text-xs font-semibold text-slate-300">
-            <History size={13} /> History
-            <div className="flex-1" />
-            <button onClick={() => setHistory([])} className="text-slate-500 hover:text-white" title="Clear">
-              <Trash2 size={13} />
-            </button>
-          </div>
-          <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-            {history.map((h, i) => (
-              <button
-                key={i}
-                onClick={() => {
-                  setSql(h);
-                  run(h);
-                }}
-                className="mb-1 w-full truncate rounded-lg bg-white/[0.03] px-2 py-1.5 text-left font-mono text-[11px] text-slate-400 hover:bg-white/[0.07] hover:text-slate-200"
-                title={h}
-              >
-                {h.slice(0, 80)}
+        <div className="hidden shrink-0 md:flex">
+          <ResizeHandle
+            axis="x"
+            onPointerDown={historyResize.startDrag}
+            onDoubleClick={historyResize.reset}
+            title="Drag to resize the history panel · double-click to reset"
+          />
+          <div className="flex flex-col overflow-hidden bg-panel" style={{ width: historyResize.size }}>
+            <div className="flex shrink-0 items-center gap-1.5 border-b border-edge px-3 py-2 text-xs font-semibold text-slate-300">
+              <History size={13} /> History
+              <div className="flex-1" />
+              <button onClick={() => setHistory([])} className="text-slate-500 hover:text-white" title="Clear">
+                <Trash2 size={13} />
               </button>
-            ))}
-            {history.length === 0 && <div className="p-3 text-center text-[11px] text-slate-600">No queries yet</div>}
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+              {history.map((h, i) => (
+                <button
+                  key={i}
+                  onClick={() => {
+                    setSql(h);
+                    run(h);
+                  }}
+                  className="mb-1 w-full truncate rounded-lg bg-white/[0.03] px-2 py-1.5 text-left font-mono text-[11px] text-slate-400 hover:bg-white/[0.07] hover:text-slate-200"
+                  title={h}
+                >
+                  {h.slice(0, 80)}
+                </button>
+              ))}
+              {history.length === 0 && <div className="p-3 text-center text-[11px] text-slate-600">No queries yet</div>}
+            </div>
           </div>
         </div>
       </div>

@@ -10,6 +10,8 @@ import ErDiagramView from "./components/ErDiagramView";
 import RolesView from "./components/RolesView";
 import ConnectionDialog from "./components/ConnectionDialog";
 import StatusBar from "./components/StatusBar";
+import ResizeHandle from "./components/ResizeHandle";
+import { useResizable } from "./lib/useResizable";
 import { connect, disconnect, getConnectionId, listDatabases, listSchemas, listTables, testConnection } from "./lib/api";
 import { loadProfiles, saveProfiles, newProfile } from "./lib/profiles";
 import type { ConnectionProfile, DatabaseEntry, DbEngine, SchemaEntry, TableEntry } from "./types";
@@ -59,6 +61,13 @@ export default function App() {
   }, [tabs]);
 
   const [dialog, setDialog] = useState<ConnectionProfile | null>(null);
+
+  const sidebarResize = useResizable({
+    storageKey: "px.sidebarWidth",
+    defaultSize: 280,
+    min: 200,
+    max: 520,
+  });
 
   const active = useMemo(() => profiles.find((p) => p.id === activeId) ?? null, [profiles, activeId]);
   const activeTab = useMemo(() => tabs.find((t) => t.id === activeTabId) ?? null, [tabs, activeTabId]);
@@ -280,6 +289,7 @@ export default function App() {
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <div className="hidden sm:flex">
             <Sidebar
+              width={sidebarResize.size}
               profiles={profiles}
               active={active}
               connected={connected}
@@ -303,6 +313,7 @@ export default function App() {
               onSwitchDatabase={handleSwitchDatabase}
               onRefresh={() => void refreshTree()}
             />
+            <ResizeHandle axis="x" onPointerDown={sidebarResize.startDrag} onDoubleClick={sidebarResize.reset} title="Drag to resize the explorer · double-click to reset" />
           </div>
 
           <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-void/60">

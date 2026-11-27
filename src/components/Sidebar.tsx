@@ -20,6 +20,7 @@ import type { ConnectionProfile, DatabaseEntry, DbEngine, NewColumnDef, SchemaEn
 import DumpDialog from "./DumpDialog";
 
 interface Props {
+  width: number;
   profiles: ConnectionProfile[];
   active: ConnectionProfile | null;
   connected: boolean;
@@ -82,7 +83,7 @@ export default function Sidebar(props: Props) {
   const f = filter.toLowerCase();
 
   return (
-    <aside className="flex w-[280px] shrink-0 flex-col overflow-hidden border-r border-edge bg-panel">
+    <aside className="flex shrink-0 flex-col overflow-hidden bg-panel" style={{ width: props.width }}>
       <div className="flex shrink-0 gap-1 border-b border-edge p-2">
         {(["explorer", "saved"] as const).map((t) => (
           <button

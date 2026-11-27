@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { KeyRound, Pencil, Plus, Trash2 } from "lucide-react";
 import {
   addColumn,
@@ -78,6 +78,32 @@ export default function StructureView({
   const [showAdd, setShowAdd] = useState(false);
   const [editing, setEditing] = useState<ColumnEntry | null>(null);
   const [dropping, setDropping] = useState<string | null>(null);
+
+  // Draggable column widths for the structure table.
+  const [widths, setWidths] = useState<Record<string, number>>(() => {
+    try {
+      const raw = localStorage.getItem("px.structureColWidths");
+      const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+      if (parsed && typeof parsed === "object") {
+        const clean: Record<string, number> = {};
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof v === "number" && Number.isFinite(v)) clean[k] = v;
+        }
+        return clean;
+      }
+    } catch {
+      /* ignore corrupt storage */
+    }
+    return {};
+  });
+  useEffect(() => {
+    try {
+      if (Object.keys(widths).length === 0) localStorage.removeItem("px.structureColWidths");
+      else localStorage.setItem("px.structureColWidths", JSON.stringify(widths));
+    } catch {
+      /* storage unavailable */
+    }
+  }, [widths]);
   const [showDropTable, setShowDropTable] = useState(false);
   const [saving, setSaving] = useState(false);
   const [mutError, setMutError] = useState<string | null>(null);
@@ -205,6 +231,48 @@ export default function StructureView({
   const btn =
     "flex h-8 items-center gap-1.5 rounded-lg border border-edge bg-white/5 px-2.5 text-xs text-slate-200 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40";
 
+  const headers = ["Column", "Type", "Nullable", "Default", "Key", ...(canAlter ? ["Actions"] : [])];
+  const defaultWidths = [190, 220, 110, 280, 90, 120];
+  const hasWidths = Object.keys(widths).length > 0;
+  const tableWidth = hasWidths
+    ? headers.reduce((sum, h, i) => sum + Math.round(widths[h] ?? defaultWidths[i] ?? 140), 0)
+    : undefined;
+
+  function startColumnResize(e: ReactPointerEvent<HTMLElement>, header: string) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const ths = e.currentTarget.closest("table")?.querySelectorAll<HTMLTableCellElement>("thead th");
+    const snapshot: Record<string, number> = {};
+    headers.forEach((h, i) => {
+      snapshot[h] = Math.max(
+        50,
+        Math.round(ths?.[i]?.getBoundingClientRect().width ?? widths[h] ?? defaultWidths[i] ?? 140),
+      );
+    });
+    const startX = e.clientX;
+    const startWidth = snapshot[header] ?? 140;
+    const body = document.body;
+    const prevCursor = body.style.cursor;
+    const prevSelect = body.style.userSelect;
+    body.style.cursor = "col-resize";
+    body.style.userSelect = "none";
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.max(60, Math.min(800, startWidth + (ev.clientX - startX)));
+      setWidths({ ...snapshot, [header]: Math.round(next) });
+    };
+    const finish = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      body.style.cursor = prevCursor;
+      body.style.userSelect = prevSelect;
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  }
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-edge px-4 py-2.5">
@@ -252,12 +320,38 @@ export default function StructureView({
       )}
 
       <div className="min-h-0 flex-1 overflow-auto">
-        <table className="w-full border-collapse text-[13px]">
+        <table
+          className={`border-collapse text-[13px] ${hasWidths ? "table-fixed" : "w-full"}`}
+          style={tableWidth ? { width: `${tableWidth}px` } : undefined}
+        >
+          {hasWidths && (
+            <colgroup>
+              {headers.map((h, i) => (
+                <col key={h} style={{ width: `${Math.round(widths[h] ?? defaultWidths[i] ?? 140)}px` }} />
+              ))}
+            </colgroup>
+          )}
           <thead className="sticky top-0">
             <tr>
-              {["Column", "Type", "Nullable", "Default", "Key", canAlter ? "Actions" : ""].filter(Boolean).map((h) => (
-                <th key={h} className="border-b border-edge bg-panel2 px-3 py-2 text-left font-semibold text-slate-200">
-                  {h}
+              {headers.map((h) => (
+                <th key={h} className="relative border-b border-edge bg-panel2 px-3 py-2 text-left font-semibold text-slate-200">
+                  <span className="inline-block max-w-full truncate">{h}</span>
+                  <span
+                    role="separator"
+                    aria-orientation="vertical"
+                    title="Drag to resize column · double-click to reset all column widths"
+                    onPointerDown={(e) => startColumnResize(e, h)}
+                    onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setWidths({});
+                    }}
+                    style={{ touchAction: "none" }}
+                    className="group absolute right-0 top-0 z-10 flex h-full w-1.5 cursor-col-resize items-center justify-center"
+                  >
+                    <span className="h-full w-px bg-transparent transition-colors group-hover:bg-neon/70" />
+                  </span>
                 </th>
               ))}
             </tr>
@@ -265,10 +359,12 @@ export default function StructureView({
           <tbody>
             {cols.map((c) => (
               <tr key={c.name} className="border-b border-white/[0.04] hover:bg-white/[0.03]">
-                <td className="px-3 py-2 font-mono font-medium text-white">{c.name}</td>
-                <td className="px-3 py-2 font-mono text-neon">{c.data_type}</td>
+                <td className="truncate px-3 py-2 font-mono font-medium text-white">{c.name}</td>
+                <td className="truncate px-3 py-2 font-mono text-neon">{c.data_type}</td>
                 <td className="px-3 py-2 text-slate-400">{c.is_nullable ? "YES" : "NO"}</td>
-                <td className="max-w-[280px] truncate px-3 py-2 font-mono text-[12px] text-slate-400">{c.default_value ?? "—"}</td>
+                <td className={`truncate px-3 py-2 font-mono text-[12px] text-slate-400 ${hasWidths ? "" : "max-w-[280px]"}`}>
+                  {c.default_value ?? "—"}
+                </td>
                 <td className="px-3 py-2">
                   {c.is_primary && (
                     <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/10 px-2 py-0.5 text-[11px] text-amber-300">

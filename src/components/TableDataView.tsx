@@ -519,6 +519,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
         filters={filters}
         onFilterChange={(col, value) => setFilters((f) => ({ ...f, [col]: value }))}
         onApplyFilters={applyFilters}
+        widthStorageKey={`px.colWidths.${schema}.${table}`}
         selectable={canEditRows}
         selected={selected}
         onToggleRow={toggleRow}
