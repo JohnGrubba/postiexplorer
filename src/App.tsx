@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Braces, Info, Network, Table2, Terminal, Users, X } from "lucide-react";
 import Header from "./components/Header";
 import Sidebar from "./components/Sidebar";
@@ -14,14 +14,16 @@ import ResizeHandle from "./components/ResizeHandle";
 import { useResizable } from "./lib/useResizable";
 import { connect, disconnect, getConnectionId, listDatabases, listSchemas, listTables, testConnection } from "./lib/api";
 import { loadProfiles, saveProfiles, newProfile } from "./lib/profiles";
+import {
+  loadWorkspace,
+  saveWorkspace,
+  tableTabId,
+  workspaceKey,
+  type TableView,
+  type ToolKind,
+  type WorkspaceTab,
+} from "./lib/workspace";
 import type { ConnectionProfile, DatabaseEntry, DbEngine, SchemaEntry, TableEntry } from "./types";
-
-type TableView = "data" | "structure";
-type ToolKind = "query" | "er" | "info" | "roles";
-
-type WorkspaceTab =
-  | { id: string; kind: "table"; schema: string; table: string; view: TableView }
-  | { id: ToolKind; kind: ToolKind };
 
 const TOOL_TABS: { kind: ToolKind; label: string; icon: typeof Table2 }[] = [
   { kind: "query", label: "Query", icon: Terminal },
@@ -30,14 +32,11 @@ const TOOL_TABS: { kind: ToolKind; label: string; icon: typeof Table2 }[] = [
   { kind: "roles", label: "Roles", icon: Users },
 ];
 
-function tableTabId(schema: string, table: string): string {
-  return `table:${schema}.${table}`;
-}
-
 export default function App() {
   const [profiles, setProfiles] = useState<ConnectionProfile[]>(() => loadProfiles());
   const [activeId, setActiveId] = useState<string | null>(() => loadProfiles()[0]?.id ?? null);
   const [connected, setConnected] = useState(false);
+  const [connectedProfileId, setConnectedProfileId] = useState<string | null>(null);
   const [connectedEngine, setConnectedEngine] = useState<DbEngine | null>(null);
   const [busy, setBusy] = useState(false);
   const [switchingDb, setSwitchingDb] = useState(false);
@@ -55,10 +54,6 @@ export default function App() {
   const [tabs, setTabs] = useState<WorkspaceTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [lastSelection, setLastSelection] = useState<{ schema: string; table: string } | null>(null);
-  const tabsRef = useRef<WorkspaceTab[]>(tabs);
-  useEffect(() => {
-    tabsRef.current = tabs;
-  }, [tabs]);
 
   const [dialog, setDialog] = useState<ConnectionProfile | null>(null);
 
@@ -81,6 +76,13 @@ export default function App() {
     saveProfiles(profiles);
   }, [profiles]);
 
+  // Persist the open tabs per connection profile + database. Only while
+  // connected, so disconnecting / switching does not wipe saved workspaces.
+  useEffect(() => {
+    if (!connected || !connectedProfileId || !currentDb) return;
+    saveWorkspace(workspaceKey(connectedProfileId, currentDb), tabs, activeTabId);
+  }, [connected, connectedProfileId, currentDb, tabs, activeTabId]);
+
   // seed a demo profile on first run so the UI is never empty
   useEffect(() => {
     if (profiles.length === 0) {
@@ -101,7 +103,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function refreshTree(openFirst = false) {
+  async function refreshTree() {
     setLoadingTree(true);
     try {
       const s = await listSchemas();
@@ -124,13 +126,6 @@ export default function App() {
         }
       }
       setTablesBySchema(map);
-      if (openFirst && tabsRef.current.length === 0) {
-        const all = Object.values(map).flat();
-        const first = all.find((t) => t.can_select) ?? all[0];
-        if (first) {
-          openTableTab(first.schema, first.name);
-        }
-      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -170,31 +165,47 @@ export default function App() {
   }
 
   function closeAllTabs() {
-    tabsRef.current = [];
     setTabs([]);
     setActiveTabId(null);
     setLastSelection(null);
+  }
+
+  /** Replace the workspace with the tabs saved for this profile + database. */
+  function restoreWorkspace(profileId: string, database: string | null, engine: DbEngine) {
+    const stored = loadWorkspace(workspaceKey(profileId, database));
+    const restored = stored.tabs.filter((t) => !(engine === "oracle" && t.kind === "roles"));
+    const nextActive =
+      stored.activeTabId && restored.some((t) => t.id === stored.activeTabId)
+        ? stored.activeTabId
+        : (restored[0]?.id ?? null);
+    const firstTable = restored.find((t) => t.kind === "table");
+    setTabs(restored);
+    setActiveTabId(nextActive);
+    setLastSelection(firstTable ? { schema: firstTable.schema, table: firstTable.table } : null);
   }
 
   async function handleConnect() {
     if (!active) return;
     setBusy(true);
     setError(null);
-    closeAllTabs();
     try {
       const t0 = performance.now();
       await connect(active);
       setLatency(Math.round(performance.now() - t0));
-      setConnectedEngine(active.engine);
-      setConnected(true);
       const dbs = await listDatabases().catch(() => []);
+      const dbName =
+        active.engine === "oracle"
+          ? (dbs[0]?.name ?? active.database)
+          : active.database.trim() !== "" ? active.database : "postgres";
+      // Restore before flipping `connected` so the persistence effect never
+      // sees an empty workspace and overwrites the saved tabs.
       setDatabases(dbs);
-      if (active.engine === "oracle") {
-        setCurrentDb(dbs[0]?.name ?? active.database);
-      } else {
-        setCurrentDb(active.database.trim() !== "" ? active.database : "postgres");
-      }
-      await refreshTree(true);
+      setCurrentDb(dbName);
+      setConnectedEngine(active.engine);
+      setConnectedProfileId(active.id);
+      restoreWorkspace(active.id, dbName, active.engine);
+      setConnected(true);
+      await refreshTree();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setConnected(false);
@@ -205,9 +216,12 @@ export default function App() {
   }
 
   async function handleSwitchDatabase(db: string) {
-    if (!active || db === currentDb) return;
+    // Follow the live connection, not a profile merely highlighted in the
+    // header while still connected to another one.
+    const connProfile = profiles.find((p) => p.id === connectedProfileId) ?? active;
+    if (!connProfile || db === currentDb) return;
     // Oracle connections are bound to one service; there is no cross-database switch.
-    if (active.engine === "oracle") return;
+    if (connProfile.engine === "oracle") return;
     const target = databases.find((d) => d.name === db);
     if (target && !target.can_connect) {
       setError(`Missing CONNECT privilege on database "${db}" — switching is disabled for the current user.`);
@@ -215,15 +229,15 @@ export default function App() {
     }
     setSwitchingDb(true);
     setError(null);
-    closeAllTabs();
     try {
       const oldId = getConnectionId();
-      await connect({ ...active, database: db });
+      await connect({ ...connProfile, database: db });
       if (oldId) await disconnect(oldId).catch(() => {});
       setCurrentDb(db);
       setSchemas([]);
       setTablesBySchema({});
-      await refreshTree(true);
+      restoreWorkspace(connProfile.id, db, connProfile.engine);
+      await refreshTree();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -234,6 +248,7 @@ export default function App() {
   async function handleDisconnect() {
     await disconnect();
     setConnected(false);
+    setConnectedProfileId(null);
     setConnectedEngine(null);
     setDatabases([]);
     setCurrentDb(null);

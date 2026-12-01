@@ -4,6 +4,12 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  /* Keep native form controls (select popups, scrollbars, date pickers) dark
+     instead of falling back to GTK's light theme on Linux/WebKitGTK. */
+  color-scheme: dark;
+}
+
 html,
 body,
 #root {
@@ -13,6 +19,24 @@ body,
   color: #e2e8f0;
   font-family: Inter, system-ui, sans-serif;
   overflow: hidden;
+}
+
+/* Native <select> controls paint with the GTK theme otherwise, which shows up
+   as a white box on Ubuntu. Drop the native appearance and draw our own
+   chevron; the Tailwind bg-* utility still supplies the background colour. */
+select:not([multiple]) {
+  -webkit-appearance: none;
+  appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6' fill='none'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%2394a3b8' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.55rem center;
+  background-size: 10px 6px;
+  padding-right: 1.75rem !important;
+}
+
+select option {
+  background-color: #0d1424;
+  color: #e2e8f0;
 }
 
 * {

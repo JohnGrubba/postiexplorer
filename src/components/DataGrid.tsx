@@ -26,6 +26,12 @@ interface Props {
   onApplyFilters?: () => void;
   /** Persist manually dragged column widths under this localStorage key. */
   widthStorageKey?: string;
+  /** Override a cell's rendered value (e.g. an unsaved inline edit). */
+  cellDisplay?: (rowIndex: number, columnIndex: number) => { text: string; isNull: boolean; dirty: boolean } | undefined;
+  /** Render an inline editor inside a cell instead of its value. */
+  cellEditor?: (rowIndex: number, columnIndex: number) => ReactNode | undefined;
+  /** Double-clicking a cell starts inline editing. */
+  onCellDoubleClick?: (rowIndex: number, columnIndex: number) => void;
 }
 
 const MONO_FONT = "12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
@@ -70,6 +76,9 @@ export default function DataGrid({
   onFilterChange,
   onApplyFilters,
   widthStorageKey,
+  cellDisplay,
+  cellEditor,
+  onCellDoubleClick,
 }: Props) {
   const [manualWidths, setManualWidths] = useState<Record<string, number>>(() => {
     if (!widthStorageKey) return {};
@@ -292,14 +301,39 @@ export default function DataGrid({
                 )}
                 {r.map((v, ci) => {
                   const isNull = v === null || v === undefined;
+                  const override = cellDisplay?.(ri, ci);
+                  const editor = cellEditor?.(ri, ci);
+                  const shown = override ?? { text: cell(v), isNull, dirty: false };
                   return (
                     <td
                       key={ci}
-                      className={`truncate px-3 py-1.5 text-slate-300 ${compact ? "" : "max-w-[320px]"}`}
+                      onDoubleClick={
+                        onCellDoubleClick
+                          ? (e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              onCellDoubleClick(ri, ci);
+                            }
+                          : undefined
+                      }
+                      className={`truncate px-3 py-1.5 text-slate-300 ${compact ? "" : "max-w-[320px]"} ${
+                        onCellDoubleClick ? "cursor-text" : ""
+                      }`}
                     >
-                      <span className={isNull ? "rounded bg-white/5 px-1 font-mono text-[11px] text-slate-600" : "font-mono text-[12.5px]"}>
-                        {cell(v)}
-                      </span>
+                      {editor ?? (
+                        <span
+                          className={
+                            shown.dirty
+                              ? "rounded bg-amber-400/15 px-1 font-mono text-[12.5px] text-amber-200 ring-1 ring-inset ring-amber-400/30"
+                              : shown.isNull
+                                ? "rounded bg-white/5 px-1 font-mono text-[11px] text-slate-600"
+                                : "font-mono text-[12.5px]"
+                          }
+                          title={shown.dirty ? "Unsaved edit" : undefined}
+                        >
+                          {shown.text}
+                        </span>
+                      )}
                     </td>
                   );
                 })}

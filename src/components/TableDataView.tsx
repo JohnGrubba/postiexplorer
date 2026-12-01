@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, Download, FileCode, Filter, FilterX, Pencil, Plus, RefreshCw, Shrink, Trash2, Upload } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, FileCode, Filter, FilterX, Pencil, Plus, RefreshCw, Save, Shrink, Trash2, Undo2, Upload } from "lucide-react";
 import { deleteRows, getColumns, getTableData, insertRow, updateRow } from "../lib/api";
 import { buildCsv, downloadTextFile } from "../lib/download";
 import { exportTableSql } from "../lib/dump";
@@ -31,6 +31,33 @@ function sameValue(original: unknown, next: string | null): boolean {
   if (typeof original === "object") return JSON.stringify(original) === next;
   if (typeof original === "boolean") return (original ? "true" : "false") === next;
   return String(original) === next;
+}
+
+function cellText(v: unknown): string {
+  if (v === null || v === undefined) return "NULL";
+  if (typeof v === "object") return JSON.stringify(v);
+  if (typeof v === "boolean") return v ? "true" : "false";
+  return String(v);
+}
+
+/** One outstanding inline cell edit, addressed by row id (ctid/ROWID) + column. */
+interface CellDraft {
+  ctid: string;
+  column: string;
+  text: string;
+  isNull: boolean;
+  original: unknown;
+  nullable: boolean;
+}
+
+function draftKey(ctid: string, column: string): string {
+  return `${ctid}\u0000${column}`;
+}
+
+function draftDirty(draft: CellDraft): boolean {
+  if (draft.isNull) return draft.original !== null && draft.original !== undefined;
+  if (draft.original === null || draft.original === undefined) return true;
+  return !sameValue(draft.original, draft.text);
 }
 
 function filterKey(filters: Record<string, string>): string {
@@ -68,6 +95,9 @@ export default function TableDataView({ schema, table, engine }: Props) {
   const [exporting, setExporting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [mutError, setMutError] = useState<string | null>(null);
+  // Inline cell edits stay outstanding until the top Save button applies them.
+  const [drafts, setDrafts] = useState<Record<string, CellDraft>>({});
+  const [editing, setEditing] = useState<Set<string>>(() => new Set());
 
   const [filters, setFilters] = useState<Record<string, string>>({});
   const [showFilters, setShowFilters] = useState(() => localStorage.getItem(FILTER_ROW_KEY) !== "0");
@@ -128,6 +158,8 @@ export default function TableDataView({ schema, table, engine }: Props) {
     setShowDelete(false);
     setShowImport(false);
     setMutError(null);
+    setDrafts({});
+    setEditing(new Set());
     setFilters({});
     if (schema && table) load(0, pageSize, null, null, {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -151,6 +183,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
   const canDelete = data?.can_delete ?? false;
   const canEditRows = editable && (canUpdate || canDelete);
   const activeFilters = toFilterList(filters);
+  const dirtyDraftCount = Object.values(drafts).filter(draftDirty).length;
   const addTitle = !data
     ? "Loading…"
     : !editable
@@ -212,6 +245,159 @@ export default function TableDataView({ schema, table, engine }: Props) {
     }
   }
 
+  async function startCellEdit(rowIndex: number, columnIndex: number) {
+    if (!data || !schema || !table || !editable || !canUpdate) return;
+    const ctid = data.ctids[rowIndex];
+    const column = data.columns[columnIndex];
+    if (!ctid || !column) {
+      setMutError("Row id missing — please refresh and try again.");
+      return;
+    }
+    const original = data.rows[rowIndex]?.[columnIndex];
+    setMutError(null);
+    let meta = cols.find((c) => c.name === column);
+    if (!meta) {
+      try {
+        meta = (await ensureColumns()).find((c) => c.name === column);
+      } catch (e) {
+        setMutError(e instanceof Error ? e.message : String(e));
+        return;
+      }
+    }
+    const key = draftKey(ctid, column);
+    setDrafts((prev) =>
+      prev[key]
+        ? prev
+        : {
+            ...prev,
+            [key]: {
+              ctid,
+              column,
+              text: original === null || original === undefined ? "" : cellText(original),
+              isNull: original === null || original === undefined,
+              original,
+              nullable: meta?.is_nullable ?? true,
+            },
+          },
+    );
+    // Every double-clicked cell keeps its own editor open — several edits can
+    // be outstanding at once and are all applied by the top Save button.
+    setEditing((prev) => new Set(prev).add(key));
+  }
+
+  function patchDraft(key: string, patch: Partial<CellDraft>) {
+    setDrafts((prev) => {
+      const draft = prev[key];
+      if (!draft) return prev;
+      return { ...prev, [key]: { ...draft, ...patch } };
+    });
+  }
+
+  function commitCell(key: string) {
+    setEditing((prev) => {
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+    setDrafts((prev) => {
+      const draft = prev[key];
+      if (draft && draftDirty(draft)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }
+
+  function cancelCell(key: string) {
+    setEditing((prev) => {
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+    setDrafts((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }
+
+  function discardEdits() {
+    setDrafts({});
+    setEditing(new Set());
+    setMutError(null);
+  }
+
+  /** Drop inline drafts for rows whose ctid/ROWID is about to become stale. */
+  function discardDraftRows(ctids: string[]) {
+    const stale = new Set(ctids);
+    const keys = Object.entries(drafts)
+      .filter(([, draft]) => stale.has(draft.ctid))
+      .map(([key]) => key);
+    if (keys.length === 0) return;
+    setDrafts((prev) => {
+      const next = { ...prev };
+      for (const key of keys) delete next[key];
+      return next;
+    });
+    setEditing((prev) => {
+      const next = new Set(prev);
+      for (const key of keys) next.delete(key);
+      return next;
+    });
+  }
+
+  async function handleSaveEdits() {
+    if (!schema || !table) return;
+    const entries = Object.entries(drafts).filter(([, draft]) => draftDirty(draft));
+    if (entries.length === 0) {
+      setEditing(new Set());
+      return;
+    }
+    const groups = new Map<string, { patch: Record<string, unknown>; keys: string[] }>();
+    for (const [key, draft] of entries) {
+      if (draft.isNull && !draft.nullable) {
+        setMutError(`"${draft.column}" is NOT NULL — provide a value.`);
+        return;
+      }
+      let group = groups.get(draft.ctid);
+      if (!group) {
+        group = { patch: {}, keys: [] };
+        groups.set(draft.ctid, group);
+      }
+      group.patch[draft.column] = draft.isNull ? null : draft.text;
+      group.keys.push(key);
+    }
+    setSaving(true);
+    setMutError(null);
+    const savedKeys: string[] = [];
+    try {
+      // One UPDATE per row, with all edited columns of that row in a single patch.
+      for (const [ctid, group] of groups) {
+        await updateRow(schema, table, ctid, group.patch);
+        savedKeys.push(...group.keys);
+      }
+      setDrafts({});
+      setEditing(new Set());
+      await load();
+    } catch (e) {
+      // Rows saved before the failure are gone; keep the rest editable.
+      setDrafts((prev) => {
+        const next = { ...prev };
+        for (const key of savedKeys) delete next[key];
+        return next;
+      });
+      setEditing((prev) => {
+        const next = new Set(prev);
+        for (const key of savedKeys) next.delete(key);
+        return next;
+      });
+      setMutError(e instanceof Error ? e.message : String(e));
+      await load();
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function openInsert() {
     setMutError(null);
     try {
@@ -263,6 +449,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
     setMutError(null);
     try {
       await updateRow(schema, table, ctid, patch, defaults);
+      discardDraftRows([ctid]);
       setEditIndex(null);
       await load();
     } catch (e) {
@@ -283,6 +470,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
     setMutError(null);
     try {
       await deleteRows(schema, table, ctids);
+      discardDraftRows(ctids);
       setShowDelete(false);
       setSelected(new Set());
       // If the page was emptied, step back so we never sit on a blank page.
@@ -386,6 +574,21 @@ export default function TableDataView({ schema, table, engine }: Props) {
             </span>
           )}
         </div>
+        {dirtyDraftCount > 0 && (
+          <>
+            <button
+              onClick={() => void handleSaveEdits()}
+              disabled={saving}
+              title={`Apply ${dirtyDraftCount} outstanding cell edit${dirtyDraftCount === 1 ? "" : "s"}`}
+              className="flex h-8 items-center gap-1.5 rounded-lg bg-gradient-to-r from-neon to-violet2 px-2.5 text-xs font-semibold text-void shadow-glow transition disabled:opacity-50"
+            >
+              <Save size={13} /> {saving ? "Saving…" : `Save ${dirtyDraftCount} change${dirtyDraftCount === 1 ? "" : "s"}`}
+            </button>
+            <button onClick={discardEdits} disabled={saving} title="Discard all unsaved cell edits" className={btn}>
+              <Undo2 size={13} /> Discard
+            </button>
+          </>
+        )}
         <button onClick={openInsert} disabled={!editable || !canInsert} title={addTitle} className={btn}>
           <Plus size={13} /> Add
         </button>
@@ -524,6 +727,64 @@ export default function TableDataView({ schema, table, engine }: Props) {
         selected={selected}
         onToggleRow={toggleRow}
         onToggleAll={toggleAll}
+        cellDisplay={(ri, ci) => {
+          const ctid = data?.ctids[ri];
+          const column = data?.columns[ci];
+          if (!ctid || !column) return undefined;
+          const draft = drafts[draftKey(ctid, column)];
+          if (!draft || !draftDirty(draft)) return undefined;
+          return { text: draft.isNull ? "NULL" : draft.text, isNull: draft.isNull, dirty: true };
+        }}
+        cellEditor={(ri, ci) => {
+          const ctid = data?.ctids[ri];
+          const column = data?.columns[ci];
+          if (!ctid || !column) return undefined;
+          const key = draftKey(ctid, column);
+          const draft = drafts[key];
+          if (!draft || !editing.has(key)) return undefined;
+          return (
+            <span
+              className="flex min-w-0 items-center gap-1"
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+            >
+              <input
+                autoFocus
+                disabled={saving}
+                value={draft.isNull ? "" : draft.text}
+                placeholder={draft.isNull ? "NULL" : undefined}
+                onChange={(e) => patchDraft(key, { text: e.target.value, isNull: false })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitCell(key);
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    cancelCell(key);
+                  }
+                }}
+                spellCheck={false}
+                title="Enter closes this editor · Esc reverts it · Save applies every outstanding edit"
+                className="h-6 w-full min-w-[60px] rounded border border-neon/60 bg-void px-1 font-mono text-[12px] text-slate-100 outline-none"
+              />
+              {draft.nullable && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  title="Store SQL NULL"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => patchDraft(key, { isNull: true })}
+                  className={`rounded px-1 py-0.5 text-[10px] font-semibold ${
+                    draft.isNull ? "bg-amber-400/20 text-amber-200" : "bg-white/5 text-slate-500 hover:text-slate-300"
+                  }`}
+                >
+                  NULL
+                </button>
+              )}
+            </span>
+          );
+        }}
+        onCellDoubleClick={editable && canUpdate ? (ri, ci) => void startCellEdit(ri, ci) : undefined}
         actions={
           canEditRows
             ? (ri) => (
