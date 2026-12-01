@@ -5,6 +5,7 @@ import {
   Database,
   DatabaseBackup,
   DatabaseZap,
+  Download,
   FolderGit2,
   LayoutGrid,
   Lock,
@@ -14,6 +15,7 @@ import {
   Settings2,
   Table2,
   Trash2,
+  Upload,
 } from "lucide-react";
 import { createTable } from "../lib/api";
 import type { ConnectionProfile, DatabaseEntry, DbEngine, NewColumnDef, SchemaEntry, TableEntry } from "../types";
@@ -34,6 +36,8 @@ interface Props {
   selectedTable: string | null;
   loadingTree: boolean;
   onNew: () => void;
+  onImportConnections: () => void;
+  onExportConnections: () => void;
   onDelete: (id: string) => void;
   onEdit: (p: ConnectionProfile) => void;
   onOpenSettings: (p: ConnectionProfile) => void;
@@ -106,6 +110,23 @@ export default function Sidebar(props: Props) {
 
       {tab === "saved" ? (
         <div className="min-h-0 flex-1 overflow-y-auto p-2">
+          <div className="mb-2 grid grid-cols-2 gap-1.5">
+            <button
+              onClick={props.onImportConnections}
+              title="Import Oracle connections from a SQL Developer .json or .xml export"
+              className="flex h-7 items-center justify-center gap-1.5 rounded-lg border border-edge bg-white/[0.03] text-xs text-slate-300 hover:bg-white/[0.07]"
+            >
+              <Upload size={12} /> Import
+            </button>
+            <button
+              onClick={props.onExportConnections}
+              title="Export Oracle connections as a SQL Developer .json file"
+              className="flex h-7 items-center justify-center gap-1.5 rounded-lg border border-edge bg-white/[0.03] text-xs text-slate-300 hover:bg-white/[0.07]"
+            >
+              <Download size={12} /> Export
+            </button>
+          </div>
+          <div className="mb-2 text-center text-[10px] uppercase tracking-wider text-slate-600">SQL Developer format</div>
           {props.profiles.map((p) => (
             <div
               key={p.id}

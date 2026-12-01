@@ -9,6 +9,8 @@ import InfoView from "./components/InfoView";
 import ErDiagramView from "./components/ErDiagramView";
 import RolesView from "./components/RolesView";
 import ConnectionDialog from "./components/ConnectionDialog";
+import ConnectionImportDialog from "./components/ConnectionImportDialog";
+import ConnectionExportDialog from "./components/ConnectionExportDialog";
 import StatusBar from "./components/StatusBar";
 import ResizeHandle from "./components/ResizeHandle";
 import { useResizable } from "./lib/useResizable";
@@ -56,6 +58,7 @@ export default function App() {
   const [lastSelection, setLastSelection] = useState<{ schema: string; table: string } | null>(null);
 
   const [dialog, setDialog] = useState<ConnectionProfile | null>(null);
+  const [connectionTransfer, setConnectionTransfer] = useState<"import" | "export" | null>(null);
 
   const sidebarResize = useResizable({
     storageKey: "px.sidebarWidth",
@@ -318,6 +321,8 @@ export default function App() {
               selectedTable={activeTableTab?.table ?? null}
               loadingTree={loadingTree}
               onNew={() => setDialog(newProfile(uiEngine))}
+              onImportConnections={() => setConnectionTransfer("import")}
+              onExportConnections={() => setConnectionTransfer("export")}
               onDelete={(id) => {
                 setProfiles((p) => p.filter((x) => x.id !== id));
                 if (activeId === id) setActiveId(null);
@@ -521,6 +526,22 @@ export default function App() {
             return r.ok ? `OK · ${r.version ?? fallback} · ${r.latency_ms} ms` : `FAILED · ${r.error}`;
           }}
         />
+      )}
+
+      {connectionTransfer === "import" && (
+        <ConnectionImportDialog
+          existingProfiles={profiles}
+          onClose={() => setConnectionTransfer(null)}
+          onImport={(imported) => {
+            setProfiles((prev) => [...prev, ...imported]);
+            if (imported.length > 0) setActiveId(imported[0].id);
+            setConnectionTransfer(null);
+          }}
+        />
+      )}
+
+      {connectionTransfer === "export" && (
+        <ConnectionExportDialog profiles={profiles} onClose={() => setConnectionTransfer(null)} />
       )}
     </div>
   );

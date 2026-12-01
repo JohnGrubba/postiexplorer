@@ -58,6 +58,8 @@ Or build locally — see [BUILD.md](BUILD.md).
 ![SQL editor](screenshots/app-03-query.png)
 ![Oracle connection](screenshots/app-14-oracle.png)
 ![Oracle connection profile](screenshots/app-15-oracle-connection.png)
+![SQL Developer connection import with key verification](screenshots/app-18-sqldeveloper-import.png)
+![SQL Developer connection export with password encryption](screenshots/app-19-sqldeveloper-export.png)
 
 ## Features
 
@@ -66,6 +68,7 @@ Or build locally — see [BUILD.md](BUILD.md).
 | Area | What you get |
 | ---- | ------------ |
 | **Connections** | Profiles (engine, host, port, user, password, database/service, sslmode) persisted to `localStorage` (`src/lib/profiles.ts`), managed in the sidebar's Connections tab; choose **PostgreSQL** or **Oracle** per profile; demo `Localhost` PostgreSQL profile seeded on first run; test-connection with latency + server version; detailed errors with SQLSTATE codes for PostgreSQL (e.g. `28P01`, `3D000`) and `ORA-xxxxx` codes for Oracle — never bare `db error` |
+| **SQL Developer connections** | Import and export Oracle profiles in Oracle SQL Developer's own `connections.json` format (Connections tab → **Import** / **Export**); legacy JNDI **XML** exports are accepted too. Import previews every connection, lets you pick a subset, preserves service names / SIDs / full `(DESCRIPTION=…)` descriptors, and flags TNS aliases that need a descriptor. Password handling mirrors SQL Developer: exports offer **Encrypt passwords** (AES-256-CBC + PBKDF2-HMAC-SHA256, 5000 iterations, random IV; plus the `ExportPasswordMode=Key` and encrypted `ValidKey` `ExportKeyChecksum` fields) or **Remove passwords**; imports decrypt files encrypted with any SQL Developer release — `v2$…` AES-GCM (current), legacy AES-GCM/AES-CBC (19.2+), `PBEWithMD5AndDES` (4–19.1), and self-contained `05…` DES (v3) — verify the checksum before trusting a key, and fall back to metadata-only import when the key is unknown. Written files are accepted by SQL Developer/SQLcl with the same key (verified against SQLcl 26.3); wrong keys are rejected by the checksum exactly as in SQL Developer |
 | **Database picker** | PostgreSQL: leave the database empty to land on the `postgres` maintenance DB (`effectiveProfile` in `api.ts` + `conn_string` in `db.rs`), then switch databases from the sidebar without reconnecting manually (old connection id is closed, tree is refreshed); databases without `CONNECT` are shown disabled with `(no CONNECT)`. Oracle: a profile is bound to one service; the sidebar shows the connected **Service** instead of a picker |
 | **Explorer** | Schemas / tables / views / matviews / foreign tables with table filter, row estimates, sizes, and refresh; per-schema `+` button opens a create-table dialog (gated by `can_create`); lock icons + disabled rows for missing `USAGE` / `SELECT`; per-schema failure never wipes the whole tree. Oracle schemas are user schemas (`ALL_USERS`), tables/views/mviews come from `ALL_TABLES` / `ALL_VIEWS` / `ALL_MVIEWS` |
 | **Workspace tabs** | SQL Developer-style document tabs above the grid: opening a table starts (or focuses) its own tab, so several tables stay open with independent page, sort, filter and scroll state; each table tab has **Data** / **Structure** sub-views; Query, ER Model, Server and Roles open as singleton tool tabs from the right-hand tab bar; tabs show schema-qualified names, close with `×`, and closing the active tab falls back to a neighbour. Open tabs (including the active tab and Data/Structure view) are persisted per connection profile + database in `localStorage` (`postiexplorer.workspaces.v1`) and reopened on the next connect; switching databases restores that database's saved workspace. Nothing is opened automatically — a first connect, or a connection with no saved tabs, starts with an empty workspace |
@@ -198,9 +201,15 @@ pure-Rust [`oracledb`](https://crates.io/crates/oracledb) driver (currently a
 beta release; Rust 1.89+). In **Connections → +**, switch **Engine** to
 **Oracle**, set host/port (default `1521`), user/password and the **Service**
 (e.g. `ORCLPDB1`). For TNS descriptors, TCPS or wallets, paste a full
-`(DESCRIPTION=…)` string into the Service field. Oracle 12c or later is
-required (`OFFSET … FETCH NEXT` and identity/default DDL are used). Oracle
-connections expose Explorer / Data / Structure / ER / Query / Server; the
+`(DESCRIPTION=…)` string into the Service field. Existing profiles can be
+brought over from SQL Developer with **Connections → Import** (JSON or legacy
+XML); an export key is prompted for only when the file contains encrypted
+passwords, and a checksum mismatch is reported before any profile is added.
+**Export** writes a `connections.json` that SQL Developer 19.2+ / SQLcl can
+import, either with passwords encrypted under a key you choose or with all
+passwords removed. Oracle 12c or later is required (`OFFSET … FETCH NEXT` and
+identity/default DDL are used). Oracle connections expose Explorer / Data /
+Structure / ER / Query / Server; the
 Roles tab and SQL dump/restore are PostgreSQL-only in this build. Oracle
 catalog/ROWID paths are covered by unit tests and were verified against a live
 Oracle Database 26ai Free instance (users, views, materialized views, LOBs,
@@ -218,18 +227,26 @@ src/                  React frontend
                       localStorage (`postiexplorer.workspaces.v1`)
   assets/logo.svg     App logo (header)
   components/         Header, Sidebar (+ engine-aware CreateTableDialog,
-                      Dump/Restore button → DumpDialog), ResizeHandle,
+                      Dump/Restore button → DumpDialog, SQL Developer import/
+                      export buttons), ResizeHandle,
                       DataGrid (filter row + content-fit + draggable column
                       widths), TableDataView (+ CsvImportDialog for CSV import,
                       CSV + SQL export buttons), RowEditorDialog, StructureView
                       (+ ColumnDialog, draggable column widths),
                       ErDiagramView, QueryView (multi-statement tabs, Open .sql,
                       draggable editor/results/history),
-                      InfoView, RolesView, ConnectionDialog (engine selector), StatusBar
+                      InfoView, RolesView, ConnectionDialog (engine selector),
+                      ConnectionImportDialog / ConnectionExportDialog
+                      (SQL Developer JSON/XML + password-key handling), StatusBar
   lib/api.ts          Tauri invoke wrapper + browser mock fallback (isTauri,
                       engine-aware effectiveProfile, connectionId)
   lib/mock.ts         Demo dataset (PostgreSQL and Oracle-flavoured preview)
   lib/profiles.ts     localStorage persistence + engine migration for old profiles
+  lib/sqldeveloper.ts SQL Developer JSON/XML parse + build, SID/descriptor/TNS
+                      mapping, password-state preview, unique imported names
+  lib/sqlDevCrypto.ts SQL Developer password codecs (WebCrypto AES-GCM/AES-CBC +
+                      legacy DES/MD5): v2$, AES-GCM, AES-CBC, PBEWithMD5AndDES,
+                      v3 05-hex, key checksum (`ValidKey`)
   lib/download.ts     Native save-dialog vs anchor download + BOM CSV builder
   lib/csv.ts          RFC-4180 parseCsv + mapCsvToColumns for imports
   lib/useResizable.ts Drag-to-resize hook (pointer drag, clamp vs measured pane,
@@ -256,7 +273,8 @@ src-tauri/
 scripts/              sync-version.mjs (package.json → tauri.conf.json + Cargo.toml),
                       artifact-names.mjs (versionless bundle names),
                       build-release.mjs (collects bundles into ./releases/)
-screenshots/          15 verified UI states (app-01 … app-15, incl. Oracle)
+screenshots/          17 verified UI states (app-01 … app-19, incl. Oracle and
+                      SQL Developer import/export)
 seed.sql              demo_db seed (users/orders/products, order_summary view,
                       auth.sessions, billing.invoices)
 docker-compose.yml    Local postgres:16 + seed mount
