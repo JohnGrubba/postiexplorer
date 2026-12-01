@@ -11,8 +11,8 @@
     winX64Setup: { file: "PostiExplorer_x64-setup.exe", label: "Installer (x64)", desc: "Guided setup for Windows 10/11 64-bit.", kind: "exe", size: "~3 MB" },
     winX64Port: { file: "postiexplorer.exe", label: "Portable (.exe)", desc: "Single file, no install. Needs WebView2 (preinstalled).", kind: "exe", size: "~13 MB" },
     winArmSetup: { file: "PostiExplorer_arm64-setup.exe", label: "Installer (ARM64)", desc: "For Snapdragon / Surface Pro X and newer.", kind: "exe", size: "~3 MB" },
-    linuxApp: { file: "PostiExplorer_amd64.AppImage", label: "AppImage (x64)", desc: "Single file. chmod +x to run.", kind: "appimage", size: "~90 MB" },
-    linuxDeb: { file: "PostiExplorer_amd64.deb", label: ".deb (x64)", desc: "For Debian / Ubuntu / Pop!_OS.", kind: "deb", size: "~90 MB" },
+    linuxApp: { file: "PostiExplorer_amd64.AppImage", label: "AppImage (x64)", desc: "Portable single file. chmod +x to run — much larger download.", kind: "appimage", size: "~80 MB" },
+    linuxDeb: { file: "PostiExplorer_amd64.deb", label: ".deb (x64)", desc: "Smaller download. For Debian / Ubuntu / Pop!_OS.", kind: "deb", size: "~7 MB" },
     macDmg: { file: "PostiExplorer_aarch64.dmg", label: ".dmg (Apple Silicon)", desc: "For M1/M2/M3/M4 Macs. Drag to Applications.", kind: "dmg", size: "~90 MB" }
   };
 
@@ -23,8 +23,8 @@
       { h: "Windows ARM64", asset: "winArmSetup", install: "Installer for ARM64 devices (installer-only)." }
     ],
     linux: [
-      { h: "Linux x64 — recommended", asset: "linuxApp", primary: true, install: "chmod +x PostiExplorer_amd64.AppImage && ./PostiExplorer_amd64.AppImage" },
-      { h: "Linux x64 — .deb", asset: "linuxDeb", install: "sudo dpkg -i PostiExplorer_amd64.deb" }
+      { h: "Linux x64 — recommended", asset: "linuxDeb", primary: true, install: "sudo dpkg -i PostiExplorer_amd64.deb" },
+      { h: "Linux x64 — AppImage (portable)", asset: "linuxApp", install: "chmod +x PostiExplorer_amd64.AppImage && ./PostiExplorer_amd64.AppImage" }
     ],
     macos: [
       { h: "macOS Apple Silicon — recommended", asset: "macDmg", primary: true, install: "Open the .dmg and drag PostiExplorer to Applications." }
@@ -56,7 +56,7 @@
 
   function primaryAsset(det) {
     if (det.os === "windows") return det.arch === "arm64" ? "winArmSetup" : "winX64Setup";
-    if (det.os === "linux") return "linuxApp";
+    if (det.os === "linux") return "linuxDeb";
     return "macDmg";
   }
 

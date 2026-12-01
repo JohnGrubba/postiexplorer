@@ -75,8 +75,9 @@ and `.../bundle/` — `releases/` is just the collected, shippable copy.
 - **Windows portable**: `target/release/postiexplorer.exe` runs as-is on
   Win10/11 (WebView2 runtime required — preinstalled on stock Windows).
   Distribute the NSIS `-setup.exe` if you want an installer.
-- **Linux portable**: the `.AppImage` is the single-file equivalent —
-  `chmod +x *.AppImage && ./PostiExplorer*.AppImage`.
+- **Linux**: prefer distributing the `.deb` — it is roughly ten times smaller
+  than the AppImage (~7 MB vs ~80 MB). The `.AppImage` is the portable,
+  no-install fallback — `chmod +x *.AppImage && ./PostiExplorer*.AppImage`.
 - **macOS**: distribute the `.dmg`.
 
 Bundle metadata (name, identifier, icons, category) lives in

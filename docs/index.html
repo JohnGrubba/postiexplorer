@@ -174,7 +174,7 @@ $ npm run tauri dev <span class="c"># desktop + live backend</span></code></pre>
         <strong>Install notes</strong>
         <ul>
           <li><strong>Windows:</strong> run the <code>-setup.exe</code> installer, or just launch the portable <code>postiexplorer.exe</code> (WebView2 is preinstalled on Win10/11).</li>
-          <li><strong>Linux:</strong> <code>chmod +x PostiExplorer_amd64.AppImage &amp;&amp; ./PostiExplorer_amd64.AppImage</code> — or <code>sudo dpkg -i PostiExplorer_amd64.deb</code>.</li>
+          <li><strong>Linux:</strong> grab the compact <code>.deb</code> — <code>sudo dpkg -i PostiExplorer_amd64.deb</code> (use <code>sudo apt install -f</code> if a dependency is missing). Prefer a no-install portable file? The AppImage is a much larger download: <code>chmod +x PostiExplorer_amd64.AppImage &amp;&amp; ./PostiExplorer_amd64.AppImage</code>.</li>
           <li><strong>macOS (Apple Silicon):</strong> open the <code>.dmg</code> and drag PostiExplorer to Applications. No Intel build yet — build from source or vote in the issues.</li>
           <li>File names carry <strong>no version</strong> on purpose, so these links never break. The running app shows its version in the header.</li>
         </ul>
@@ -255,7 +255,7 @@ $ npm run tauri dev      # desktop window + live DB</code></pre>
       <h2>Questions, <span class="grad">answered.</span></h2>
       <div class="faq" id="faqList">
         <details open><summary>Is PostiExplorer really free?</summary><p>Yes — MIT licensed, no paywall, no account, no telemetry. Binaries are built in public by GitHub Actions on every push to <code>main</code>.</p></details>
-        <details><summary>Which platforms are supported?</summary><p>Windows x64 (+ ARM64 installer), Linux x64 (AppImage + .deb) and macOS Apple Silicon (.dmg). The site auto-detects your OS and picks the right file.</p></details>
+        <details><summary>Which platforms are supported?</summary><p>Windows x64 (+ ARM64 installer), Linux x64 (.deb recommended, AppImage portable) and macOS Apple Silicon (.dmg). The site auto-detects your OS and picks the right file — on Linux that's the smaller .deb.</p></details>
         <details><summary>Do I need to install PostgreSQL or Oracle client libraries first?</summary><p>No — but you need a server to connect to. For local dev, <code>docker compose up -d</code> starts a seeded postgres:16. Oracle works through the pure-Rust <code>oracledb</code> driver: no Instant Client or OCI install. You can also click around the browser preview with mock data first.</p></details>
         <details><summary>Can I edit tables without a primary key?</summary><p>Yes. Row edits are addressed by PostgreSQL's internal <code>ctid</code> or Oracle's <code>ROWID</code>, so insert / update / delete work even on PK-less tables. Views and matviews stay read-only.</p></details>
         <details><summary>Is my connection secure?</summary><p>Connections are direct from your machine to your database — no cloud in between. Note: <code>sslmode=require</code> is currently accepted but the backend still uses plaintext (<code>NoTls</code>); real TLS is on the roadmap. Don't expose dev databases to the internet.</p></details>
