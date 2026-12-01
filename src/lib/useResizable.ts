@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 
 export function clampSize(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -14,13 +14,32 @@ interface ResizableOptions {
   axis?: "x" | "y";
   /** Set when the panel is left of / above the handle (dragging back grows it). */
   invert?: boolean;
+  /**
+   * Pixels that must stay visible on the far side of the handle, so a panel can
+   * never be dragged over the whole workspace. Defaults to 360 (x) / 180 (y).
+   */
+  reserve?: number;
+  /**
+   * Element the panel lives in. When given, dragging is clamped against its
+   * measured size instead of the whole window, so small windows stay usable.
+   */
+  containerRef?: RefObject<HTMLElement | null>;
 }
 
 /**
  * Drag-to-resize a panel dimension. Attach `startDrag` to a separator and use
  * `size` for the panel's width/height. Double-clicking the separator resets.
  */
-export function useResizable({ storageKey, defaultSize, min, max, axis = "x", invert = false }: ResizableOptions) {
+export function useResizable({
+  storageKey,
+  defaultSize,
+  min,
+  max,
+  axis = "x",
+  invert = false,
+  reserve,
+  containerRef,
+}: ResizableOptions) {
   const [size, setSizeState] = useState(() => {
     try {
       const raw = localStorage.getItem(storageKey);
@@ -52,10 +71,10 @@ export function useResizable({ storageKey, defaultSize, min, max, axis = "x", in
       const start = axis === "x" ? e.clientX : e.clientY;
       const from = sizeRef.current;
       // Never let a panel grow past the visible workspace.
-      const dynamicMax = Math.max(
-        min,
-        Math.min(max, axis === "x" ? window.innerWidth - 360 : window.innerHeight - 180),
-      );
+      const keepVisible = reserve ?? (axis === "x" ? 360 : 180);
+      const box = containerRef?.current;
+      const available = axis === "x" ? (box?.clientWidth ?? window.innerWidth) : (box?.clientHeight ?? window.innerHeight);
+      const dynamicMax = Math.max(min, Math.min(max, available - keepVisible));
       const body = document.body;
       const prevCursor = body.style.cursor;
       const prevSelect = body.style.userSelect;
@@ -84,7 +103,7 @@ export function useResizable({ storageKey, defaultSize, min, max, axis = "x", in
       window.addEventListener("pointerup", finish);
       window.addEventListener("pointercancel", finish);
     },
-    [axis, invert, min, max, storageKey],
+    [axis, invert, min, max, reserve, containerRef, storageKey],
   );
 
   const reset = useCallback(() => {

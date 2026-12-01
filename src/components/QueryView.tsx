@@ -22,6 +22,8 @@ const SAVE_DEBOUNCE_MS = 400;
 /** Cap persisted result rows so one huge result can't blow the localStorage quota. */
 const MAX_STORED_ROWS = 200;
 const MAX_STORED_RESULTS = 10;
+/** Space kept for the result pane (toolbar) and the separator when the editor grows. */
+const RESULT_PANE_RESERVE = 88;
 
 function quoteIdent(id: string): string {
   return `"${id.replace(/"/g, '""')}"`;
@@ -123,13 +125,18 @@ export default function QueryView({
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<string[]>([]);
 
-  // Editor height and history width are draggable and persisted.
+  // Editor height and history width are draggable and persisted. The editor can
+  // grow until barely any result pane is left, so results can be made as small
+  // as the user likes (the drag is clamped to the visible pane, not the window).
+  const rootRef = useRef<HTMLDivElement>(null);
   const editorResize = useResizable({
     storageKey: "px.queryEditorHeight",
     defaultSize: 150,
-    min: 80,
-    max: 560,
+    min: 72,
+    max: 4000,
     axis: "y",
+    reserve: RESULT_PANE_RESERVE,
+    containerRef: rootRef,
   });
   const historyResize = useResizable({
     storageKey: "px.queryHistoryWidth",
@@ -139,6 +146,19 @@ export default function QueryView({
     axis: "x",
     invert: true,
   });
+
+  // A saved height from a taller window must not bury the result pane here.
+  useEffect(() => {
+    const clampToPane = () => {
+      const pane = rootRef.current?.clientHeight ?? 0;
+      if (pane <= 0) return;
+      const limit = Math.max(72, pane - RESULT_PANE_RESERVE);
+      if (editorResize.size > limit) editorResize.setSize(limit);
+    };
+    clampToPane();
+    window.addEventListener("resize", clampToPane);
+    return () => window.removeEventListener("resize", clampToPane);
+  }, [editorResize.size, editorResize.setSize]);
 
   // ── per-connection persistence ──
   const keyRef = useRef(persistKey);
@@ -253,7 +273,7 @@ export default function QueryView({
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+    <div ref={rootRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="flex shrink-0 items-center gap-2 border-b border-edge px-3 py-2">
         <div className="text-[13px] font-semibold text-white">SQL Editor</div>
         <span className="hidden text-[11px] text-slate-500 lg:inline" title="Separate statements with ; — all run in order">
