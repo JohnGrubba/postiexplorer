@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, Download, FileCode, Filter, FilterX, Pencil, Plus, RefreshCw, Save, Shrink, Trash2, Undo2, Upload } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, FileCode, Filter, FilterX, Pencil, Plus, RefreshCw, Save, Shrink, Tags, Trash2, Undo2, Upload } from "lucide-react";
 import { deleteRows, getColumns, getTableData, insertRow, updateRow } from "../lib/api";
 import { buildCsv, downloadTextFile } from "../lib/download";
 import { exportTableSql } from "../lib/dump";
@@ -76,6 +76,7 @@ function toFilterList(filters: Record<string, string>): ColumnFilter[] {
 
 const FIT_COLUMNS_KEY = "px.fitColumns";
 const FILTER_ROW_KEY = "px.showFilterRow";
+const SHOW_TYPES_KEY = "px.showColumnTypes";
 
 export default function TableDataView({ schema, table, engine }: Props) {
   const [data, setData] = useState<TableDataResult | null>(null);
@@ -102,6 +103,9 @@ export default function TableDataView({ schema, table, engine }: Props) {
   const [filters, setFilters] = useState<Record<string, string>>({});
   const [showFilters, setShowFilters] = useState(() => localStorage.getItem(FILTER_ROW_KEY) !== "0");
   const [fitColumns, setFitColumns] = useState(() => localStorage.getItem(FIT_COLUMNS_KEY) === "1");
+  const [showTypes, setShowTypes] = useState(
+    () => localStorage.getItem(SHOW_TYPES_KEY) === "1" && localStorage.getItem(FIT_COLUMNS_KEY) !== "1",
+  );
   const appliedFilters = useRef(filterKey({}));
 
   useEffect(() => {
@@ -110,6 +114,9 @@ export default function TableDataView({ schema, table, engine }: Props) {
   useEffect(() => {
     localStorage.setItem(FILTER_ROW_KEY, showFilters ? "1" : "0");
   }, [showFilters]);
+  useEffect(() => {
+    localStorage.setItem(SHOW_TYPES_KEY, showTypes ? "1" : "0");
+  }, [showTypes]);
 
   async function load(
     p = page,
@@ -669,8 +676,25 @@ export default function TableDataView({ schema, table, engine }: Props) {
           </button>
         )}
         <button
-          onClick={() => setFitColumns((v) => !v)}
-          title="Shrink every column to its content width — long header names truncate"
+          onClick={() => {
+            const next = !showTypes;
+            setShowTypes(next);
+            // Types need header room; leave content-fit mode when enabling them.
+            if (next) setFitColumns(false);
+          }}
+          title={showTypes ? "Hide the column types in the header" : "Show the column types next to the column names"}
+          className={`${btn} ${showTypes ? "border-neon/40 text-neon" : ""}`}
+        >
+          <Tags size={13} /> Types
+        </button>
+        <button
+          onClick={() => {
+            const next = !fitColumns;
+            setFitColumns(next);
+            // Content-fit headers truncate, so types cannot be shown with it.
+            if (next) setShowTypes(false);
+          }}
+          title="Shrink every column to its content width — long header names truncate and column types are hidden"
           className={`${btn} ${fitColumns ? "border-neon/40 text-neon" : ""}`}
         >
           <Shrink size={13} /> Fit
@@ -703,7 +727,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
 
       <DataGrid
         columns={data?.columns ?? []}
-        columnTypes={data?.column_types}
+        columnTypes={showTypes ? data?.column_types : undefined}
         rows={data?.rows ?? []}
         orderBy={orderBy}
         orderDir={orderDir}
