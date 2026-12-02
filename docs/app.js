@@ -36,6 +36,7 @@
     { f: "app-11-er-diagram.png", t: "Interactive ER diagram" },
     { f: "app-03-query.png", t: "Multi-statement SQL editor" },
     { f: "app-12-row-editor.png", t: "Row editor (PK-optional)" },
+    { f: "app-20-row-sql-export.png", t: "Selected-row SQL export" },
     { f: "app-13-structure.png", t: "Structure / DDL editing" },
     { f: "app-14-oracle.png", t: "Oracle explorer (ROWID editing)" },
     { f: "app-15-oracle-connection.png", t: "Oracle connection profile" },

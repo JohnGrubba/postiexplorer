@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, Download, FileCode, Filter, FilterX, Pencil, Plus, RefreshCw, Save, Shrink, Tags, Trash2, Undo2, Upload } from "lucide-react";
+import { ChevronLeft, ChevronRight, ClipboardCopy, Download, FileCode, Filter, FilterX, Pencil, Plus, RefreshCw, Save, Shrink, Tags, Trash2, Undo2, Upload } from "lucide-react";
 import { deleteRows, getColumns, getTableData, insertRow, updateRow } from "../lib/api";
 import { buildCsv, downloadTextFile } from "../lib/download";
 import { exportTableSql } from "../lib/dump";
@@ -7,6 +7,7 @@ import type { ColumnEntry, ColumnFilter, DbEngine, TableDataResult } from "../ty
 import { EXPORT_MAX_ROWS } from "../types";
 import DataGrid from "./DataGrid";
 import RowEditorDialog, { type EditorValues } from "./RowEditorDialog";
+import RowExportDialog from "./RowExportDialog";
 import CsvImportDialog from "./CsvImportDialog";
 
 interface Props {
@@ -93,6 +94,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
   const [showInsert, setShowInsert] = useState(false);
   const [showDelete, setShowDelete] = useState(false);
   const [showImport, setShowImport] = useState(false);
+  const [showSqlExport, setShowSqlExport] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [mutError, setMutError] = useState<string | null>(null);
@@ -164,6 +166,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
     setShowInsert(false);
     setShowDelete(false);
     setShowImport(false);
+    setShowSqlExport(false);
     setMutError(null);
     setDrafts({});
     setEditing(new Set());
@@ -206,6 +209,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
         : !canUpdate
           ? "Missing UPDATE privilege on this table"
           : "Edit selected row";
+  const sqlExport = showSqlExport ? selectedRowsForExport() : null;
 
   async function ensureColumns(): Promise<ColumnEntry[]> {
     if (cols.length > 0) return cols;
@@ -240,6 +244,24 @@ export default function TableDataView({ schema, table, engine }: Props) {
   function toggleAll(selectAll: boolean) {
     if (!data) return;
     setSelected(selectAll ? new Set(data.rows.map((_, i) => i)) : new Set());
+  }
+
+  /** Selected rows in grid order, with outstanding inline edits overlaid. */
+  function selectedRowsForExport(): { rows: unknown[][]; dirty: number } {
+    if (!data) return { rows: [], dirty: 0 };
+    let dirty = 0;
+    const rows = [...selected]
+      .sort((a, b) => a - b)
+      .map((ri) => {
+        const ctid = data.ctids[ri];
+        return data.columns.map((column, ci) => {
+          const draft = ctid ? drafts[draftKey(ctid, column)] : undefined;
+          if (!draft || !draftDirty(draft)) return data.rows[ri]?.[ci] ?? null;
+          dirty++;
+          return draft.isNull ? null : draft.text;
+        });
+      });
+    return { rows, dirty };
   }
 
   async function openEdit(idx: number) {
@@ -641,12 +663,27 @@ export default function TableDataView({ schema, table, engine }: Props) {
           <button
             onClick={() => void handleExportSql()}
             disabled={!data || exporting}
-            title="Export table DDL + INSERTs as .sql"
+            title="Export table DDL + INSERTs as a .sql dump file"
             className={btn}
           >
-            <FileCode size={13} /> SQL
+            <FileCode size={13} /> Dump
           </button>
         )}
+        <button
+          onClick={() => {
+            setMutError(null);
+            setShowSqlExport(true);
+          }}
+          disabled={selected.size === 0}
+          title={
+            selected.size === 0
+              ? "Select rows in the grid to export INSERT statements"
+              : `Export ${selected.size} selected row${selected.size === 1 ? "" : "s"} as SQL INSERT statements (copy or save)`
+          }
+          className={btn}
+        >
+          <ClipboardCopy size={13} /> SQL
+        </button>
         <button
           onClick={() => void openImport()}
           disabled={!editable || !canInsert}
@@ -721,7 +758,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
       </div>
 
       {error && <div className="shrink-0 border-b border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</div>}
-      {mutError && editIndex === null && !showInsert && !showDelete && !showImport && (
+      {mutError && editIndex === null && !showInsert && !showDelete && !showImport && !showSqlExport && (
         <div className="shrink-0 border-b border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{mutError}</div>
       )}
 
@@ -747,7 +784,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
         onFilterChange={(col, value) => setFilters((f) => ({ ...f, [col]: value }))}
         onApplyFilters={applyFilters}
         widthStorageKey={`px.colWidths.${schema}.${table}`}
-        selectable={canEditRows}
+        selectable={!!data && data.rows.length > 0}
         selected={selected}
         onToggleRow={toggleRow}
         onToggleAll={toggleAll}
@@ -945,6 +982,19 @@ export default function TableDataView({ schema, table, engine }: Props) {
             </div>
           </div>
         </div>
+      )}
+
+      {showSqlExport && data && sqlExport && (
+        <RowExportDialog
+          schema={schema}
+          table={table}
+          engine={engine}
+          columns={data.columns}
+          columnTypes={data.column_types}
+          rows={sqlExport.rows}
+          dirtyEdits={sqlExport.dirty}
+          onClose={() => setShowSqlExport(false)}
+        />
       )}
 
       {showImport && schema && table && (

@@ -21,6 +21,7 @@ import {
   ZoomIn,
 } from "lucide-react";
 import { getErModel, isTauri } from "../lib/api";
+import { copyText } from "../lib/clipboard";
 import { downloadTextFile } from "../lib/download";
 import type { ColumnEntry, ErDetailOptions, ErModel, ErRelation, ErTable } from "../types";
 
@@ -43,28 +44,6 @@ const EMPTY_SET: Set<string> = new Set();
 const EDGE_HIT_PX = 10;
 // Throttle for committing pan position to React state (culling) mid-gesture.
 const PAN_COMMIT_MS = 150;
-
-/** Fire-and-forget clipboard copy with textarea fallback. Returns true on best-effort success. */
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    try {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand("copy");
-      ta.remove();
-      return ok;
-    } catch {
-      return false;
-    }
-  }
-}
 
 /** Geometry for one relation edge, including bezier controls for canvas/SVG. */
 type EdgeGeom = {

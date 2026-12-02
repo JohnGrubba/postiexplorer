@@ -130,7 +130,7 @@ $ npm run tauri dev <span class="c"># desktop + live backend</span></code></pre>
         <article class="card"><div class="ic">🧱</div><h3>Structure (DDL) editing</h3><p>Create tables, add / rename / retype columns, manage NOT NULL &amp; defaults, drop columns &amp; tables — all privilege-gated, identifiers safely quoted.</p></article>
         <article class="card"><div class="ic">🕸</div><h3>Interactive ER diagram</h3><p>Pan / zoom / drag-to-arrange canvas with 4 auto-layouts, search across tables <em>and</em> columns, isolate, SVG export and Mermaid copy.</p></article>
         <article class="card"><div class="ic">⚡</div><h3>Multi-statement SQL</h3><p>PostgreSQL-aware splitting (quotes, comments, dollar-quotes) plus Oracle-aware splitting that preserves PL/SQL blocks. Per-statement tabs, timing, history, persisted queries, CSV export.</p></article>
-        <article class="card"><div class="ic">📥</div><h3>CSV import &amp; export</h3><p>RFC-4180 import with header or positional mapping, preview and chunked 500-row batches — plus one-click table export up to 50k rows.</p></article>
+        <article class="card"><div class="ic">📥</div><h3>CSV &amp; SQL row export</h3><p>RFC-4180 CSV import with header or positional mapping, preview and chunked 500-row batches — plus one-click table export up to 50k rows. Select any rows (read-only views included) to copy or save dialect-aware <code>INSERT</code> statements.</p></article>
         <article class="card"><div class="ic">💾</div><h3>SQL dump &amp; restore (PostgreSQL)</h3><p>Logical <code>.sql</code> dumps (DDL + parents-first INSERTs, views last) per database or per table, with chunked, progress-tracked restore. Oracle DDL is available per table via <code>DBMS_METADATA</code>.</p></article>
         <article class="card"><div class="ic">👥</div><h3>Role manager (PostgreSQL)</h3><p>Create / edit / drop LOGIN roles, manage memberships, connection limits and expiry — read-only pill for non-superusers, server-side enforcement. Hidden for Oracle connections.</p></article>
         <article class="card"><div class="ic">🖥</div><h3>Server overview</h3><p>Version, database size, table count, connections and uptime at a glance.</p></article>
@@ -217,7 +217,7 @@ $ npm run tauri dev      # desktop window + live DB</code></pre>
             <li>PostgreSQL &amp; Oracle connections, explorer</li>
             <li>Data grid + ctid / ROWID editing, structure / DDL</li>
             <li>ER diagram, multi-statement query editor (PL/SQL aware)</li>
-            <li>CSV import / export, PostgreSQL SQL dump &amp; restore</li>
+            <li>CSV import / export, selected-row SQL INSERT export (copy or save), PostgreSQL SQL dump &amp; restore</li>
             <li>Role manager (PostgreSQL), server overview, privileges</li>
             <li>Multi-OS CI with live-PostgreSQL tests</li>
           </ul>

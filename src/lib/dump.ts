@@ -1,5 +1,5 @@
 import { executeSqlBatch, getTableData, getTableDdl, getErModel, listSchemas, listTables } from "./api";
-import type { TableEntry } from "../types";
+import type { DbEngine, TableEntry } from "../types";
 import { EXPORT_MAX_ROWS } from "../types";
 import { splitBatch } from "./sqlsplit";
 
@@ -15,17 +15,97 @@ export function quoteIdent(id: string): string {
   return `"${id.replace(/"/g, '""')}"`;
 }
 
+function quoteSqlString(s: string): string {
+  return `'${s.replace(/'/g, "''")}'`;
+}
+
 /** Render a `getTableData` cell as a SQL literal (mirrors `json_to_literal` in db.rs). */
 export function toSqlLiteral(v: unknown): string {
   if (v === null || v === undefined) return "NULL";
   if (typeof v === "boolean") return v ? "TRUE" : "FALSE";
   if (typeof v === "number") return Number.isFinite(v) ? String(v) : "NULL";
-  if (typeof v === "string") return `'${v.replace(/'/g, "''")}'`;
+  if (typeof v === "string") return quoteSqlString(v);
   try {
-    return `'${JSON.stringify(v).replace(/'/g, "''")}'`;
+    return quoteSqlString(JSON.stringify(v));
   } catch {
-    return `'${String(v).replace(/'/g, "''")}'`;
+    return quoteSqlString(String(v));
   }
+}
+
+const ORACLE_TEMPORAL_RE = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}:\d{2})(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?$/;
+
+/**
+ * Oracle DATE / TIMESTAMP values arrive as ISO strings (`2024-01-02T03:04:05`,
+ * optional fraction + trailing `Z`). ANSI literals / `TO_*` conversions keep
+ * the export independent of the session's NLS date format.
+ */
+function oracleTemporalLiteral(value: string, dataType: string): string | null {
+  const type = dataType.toUpperCase();
+  const isDate = type === "DATE";
+  const isTimestamp = type.startsWith("TIMESTAMP");
+  if (!isDate && !isTimestamp) return null;
+  const m = ORACLE_TEMPORAL_RE.exec(value.trim());
+  if (!m) return null;
+  const [, day, time, frac = "", zone] = m;
+  if (isDate) {
+    return time ? `TO_DATE('${day} ${time}', 'YYYY-MM-DD HH24:MI:SS')` : `DATE '${day}'`;
+  }
+  const stamp = time ? `${day} ${time}${frac}` : day;
+  const format = `YYYY-MM-DD${time ? " HH24:MI:SS" : ""}${frac ? `.FF${Math.min(9, frac.length - 1)}` : ""}`;
+  if (type.includes("TIME ZONE")) {
+    if (zone) {
+      const offset = zone === "Z" ? "+00:00" : zone;
+      return `TO_TIMESTAMP_TZ('${stamp} ${offset}', '${format} TZH:TZM')`;
+    }
+    return `TO_TIMESTAMP_TZ('${stamp}', '${format}')`;
+  }
+  return `TO_TIMESTAMP('${stamp}', '${format}')`;
+}
+
+/** Render one row value for an Oracle INSERT (no native boolean/date literals). */
+function toOracleSqlLiteral(v: unknown, dataType = ""): string {
+  if (v === null || v === undefined) return "NULL";
+  if (typeof v === "boolean") return v ? "1" : "0";
+  if (typeof v === "number") return Number.isFinite(v) ? String(v) : "NULL";
+  const s =
+    typeof v === "string"
+      ? v
+      : (() => {
+          try {
+            return JSON.stringify(v);
+          } catch {
+            return String(v);
+          }
+        })();
+  const type = dataType.toUpperCase();
+  // RAW cells are serialised as `\x<hex>` by the Oracle backend.
+  if (type.includes("RAW") && s.startsWith("\\x")) return `HEXTORAW('${s.slice(2)}')`;
+  const temporal = oracleTemporalLiteral(s, type);
+  return temporal ?? quoteSqlString(s);
+}
+
+export interface RowInsertOptions {
+  schema: string;
+  table: string;
+  columns: string[];
+  rows: unknown[][];
+  engine?: DbEngine;
+  /** Oracle only: used to emit DATE/TIMESTAMP/RAW literal conversions. */
+  columnTypes?: string[];
+}
+
+/**
+ * One `INSERT INTO … VALUES (…)` per row, for copying selected grid rows into
+ * another client or saving as a `.sql` file. PostgreSQL and Oracle dialects.
+ */
+export function buildRowInserts({ schema, table, columns, rows, engine = "postgres", columnTypes = [] }: RowInsertOptions): string {
+  const target = `${quoteIdent(schema)}.${quoteIdent(table)} (${columns.map(quoteIdent).join(", ")})`;
+  return rows
+    .map((row) => {
+      const values = row.map((v, i) => (engine === "oracle" ? toOracleSqlLiteral(v, columnTypes[i]) : toSqlLiteral(v)));
+      return `INSERT INTO ${target} VALUES (${values.join(", ")});`;
+    })
+    .join("\n");
 }
 
 function buildInserts(schema: string, table: string, columns: string[], rows: unknown[][]): string[] {
