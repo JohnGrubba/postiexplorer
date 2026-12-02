@@ -69,6 +69,9 @@ export default function App() {
   const [tabs, setTabs] = useState<WorkspaceTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [lastSelection, setLastSelection] = useState<{ schema: string; table: string } | null>(null);
+  const [dragTabId, setDragTabId] = useState<string | null>(null);
+  const [dragOverTabId, setDragOverTabId] = useState<string | null>(null);
+  const suppressTabClick = useRef(false);
 
   const [dialog, setDialog] = useState<ConnectionProfile | null>(null);
   const [connectionTransfer, setConnectionTransfer] = useState<"import" | "export" | null>(null);
@@ -237,6 +240,73 @@ export default function App() {
 
   function setTableView(id: string, view: TableView) {
     setTabs((prev) => prev.map((t) => (t.id === id && t.kind === "table" ? { ...t, view } : t)));
+  }
+
+  /** Drop `draggedId` immediately before/after `targetId`, keeping tab objects. */
+  function moveTab(draggedId: string, targetId: string, before: boolean) {
+    setTabs((prev) => {
+      const from = prev.findIndex((t) => t.id === draggedId);
+      const target = prev.findIndex((t) => t.id === targetId);
+      if (from < 0 || target < 0 || from === target) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(from, 1);
+      let insertAt = before ? target : target + 1;
+      if (from < insertAt) insertAt -= 1;
+      next.splice(insertAt, 0, moved);
+      // Skip the state update when the pointer is still over the same gap.
+      return next.every((t, i) => t.id === prev[i].id) ? prev : next;
+    });
+  }
+
+  /** Pointer-based tab reordering (works in WebKitGTK, unlike HTML5 DnD). */
+  function startTabDrag(e: React.PointerEvent<HTMLDivElement>, id: string) {
+    if (e.button !== 0) return;
+    // Let the close button handle its own click.
+    if ((e.target as HTMLElement).closest("[data-tab-close]")) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let active = false;
+    suppressTabClick.current = false;
+
+    const onMove = (ev: PointerEvent) => {
+      if (!active) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) return;
+        active = true;
+        suppressTabClick.current = true;
+        setDragTabId(id);
+        document.body.style.cursor = "grabbing";
+        document.body.style.userSelect = "none";
+      }
+      const hit = document
+        .elementFromPoint(ev.clientX, ev.clientY)
+        ?.closest<HTMLElement>("[data-tab-id]");
+      const targetId = hit?.dataset.tabId;
+      if (!hit || !targetId || targetId === id) return;
+      const rect = hit.getBoundingClientRect();
+      const before = ev.clientX < rect.left + rect.width / 2;
+      setDragOverTabId(targetId);
+      moveTab(id, targetId, before);
+    };
+
+    const finish = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      if (active) {
+        // Swallow the click emitted right after a drag.
+        window.setTimeout(() => {
+          suppressTabClick.current = false;
+        }, 0);
+      }
+      setDragTabId(null);
+      setDragOverTabId(null);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish, { once: true });
+    window.addEventListener("pointercancel", finish, { once: true });
   }
 
   /** Replace the workspace with the tabs saved for this profile + database. */
@@ -414,15 +484,21 @@ export default function App() {
                   return (
                     <div
                       key={t.id}
-                      className={`flex h-8 shrink-0 items-center gap-1 rounded-lg border pl-2.5 pr-1 text-[13px] transition ${
+                      data-tab-id={t.id}
+                      onPointerDown={(e) => startTabDrag(e, t.id)}
+                      className={`flex h-8 shrink-0 cursor-grab select-none items-center gap-1 rounded-lg border pl-2.5 pr-1 text-[13px] transition active:cursor-grabbing ${
                         isActive
                           ? "border-neon/40 bg-gradient-to-r from-neon/20 to-violet2/20 text-white"
                           : "border-transparent text-slate-400 hover:bg-white/5 hover:text-slate-200"
+                      } ${dragTabId === t.id ? "opacity-40" : ""} ${
+                        dragOverTabId === t.id && dragTabId !== t.id ? "ring-1 ring-neon/40" : ""
                       }`}
                     >
                       <button
-                        onClick={() => setActiveTabId(t.id)}
-                        title={meta.title}
+                        onClick={() => {
+                          if (!suppressTabClick.current) setActiveTabId(t.id);
+                        }}
+                        title={`${meta.title} · drag to reorder`}
                         className="flex min-w-0 items-center gap-1.5"
                       >
                         <Icon size={14} className="shrink-0" />
@@ -438,6 +514,7 @@ export default function App() {
                         </span>
                       </button>
                       <button
+                        data-tab-close
                         onClick={() => closeTab(t.id)}
                         title="Close tab"
                         className="grid h-5 w-5 shrink-0 place-items-center rounded text-slate-500 hover:bg-white/10 hover:text-white"
