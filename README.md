@@ -68,6 +68,7 @@ Or build locally — see [BUILD.md](BUILD.md).
 | Area | What you get |
 | ---- | ------------ |
 | **Connections** | Profiles (engine, host, port, user, password, database/service, sslmode) persisted to `localStorage` (`src/lib/profiles.ts`), managed in the sidebar's Connections tab; choose **PostgreSQL** or **Oracle** per profile; demo `Localhost` PostgreSQL profile seeded on first run; test-connection with latency + server version; detailed errors with SQLSTATE codes for PostgreSQL (e.g. `28P01`, `3D000`) and `ORA-xxxxx` codes for Oracle — never bare `db error` |
+| **Connection health** | The open session is health-checked every few seconds (`ping_connection` → `SELECT 1` / Oracle `ping`); when the server or network disappears (Wi-Fi/VPN off, server restart, silently dropped socket) the UI flips to **disconnected** automatically and shows a *Connection lost* banner instead of staying stale. A dead socket can never wedge the UI: **Disconnect** updates the state immediately and closes the backend handle best-effort. PostgreSQL connections use TCP keepalives + `tcp_user_timeout` so even an in-flight query eventually fails instead of hanging forever; a genuinely busy session is treated as alive, so long queries are not mistaken for a lost connection |
 | **SQL Developer connections** | Import and export Oracle profiles in Oracle SQL Developer's own `connections.json` format (Connections tab → **Import** / **Export**); legacy JNDI **XML** exports are accepted too. Import previews every connection, lets you pick a subset, preserves service names / SIDs / full `(DESCRIPTION=…)` descriptors, and flags TNS aliases that need a descriptor. Password handling mirrors SQL Developer: exports offer **Encrypt passwords** (AES-256-CBC + PBKDF2-HMAC-SHA256, 5000 iterations, random IV; plus the `ExportPasswordMode=Key` and encrypted `ValidKey` `ExportKeyChecksum` fields) or **Remove passwords**; imports decrypt files encrypted with any SQL Developer release — `v2$…` AES-GCM (current), legacy AES-GCM/AES-CBC (19.2+), `PBEWithMD5AndDES` (4–19.1), and self-contained `05…` DES (v3) — verify the checksum before trusting a key, and fall back to metadata-only import when the key is unknown. Written files are accepted by SQL Developer/SQLcl with the same key (verified against SQLcl 26.3); wrong keys are rejected by the checksum exactly as in SQL Developer |
 | **Database picker** | PostgreSQL: leave the database empty to land on the `postgres` maintenance DB (`effectiveProfile` in `api.ts` + `conn_string` in `db.rs`), then switch databases from the sidebar without reconnecting manually (old connection id is closed, tree is refreshed); databases without `CONNECT` are shown disabled with `(no CONNECT)`. Oracle: a profile is bound to one service; the sidebar shows the connected **Service** instead of a picker |
 | **Explorer** | Schemas / tables / views / matviews / foreign tables with table filter, row estimates, sizes, and refresh; per-schema `+` button opens a create-table dialog (gated by `can_create`); lock icons + disabled rows for missing `USAGE` / `SELECT`; per-schema failure never wipes the whole tree. Oracle schemas are user schemas (`ALL_USERS`), tables/views/mviews come from `ALL_TABLES` / `ALL_VIEWS` / `ALL_MVIEWS` |
@@ -138,7 +139,11 @@ the data-grid filter row is parsed in Rust (`FilterExpr`: comparison, `LIKE`/
 queries with bound values — comparison parameters are `$n::text`-cast to the
 catalog type so numbers/dates compare correctly without text semantics —
 and unknown filter columns return a clear error;
-empty `profile.database` connects to the `postgres` maintenance DB.
+empty `profile.database` connects to the `postgres` maintenance DB;
+`conn_string` sets `keepalives*` + `tcp_user_timeout=20` so dropped networks
+surface as connection errors instead of hanging, and `op_ping` (backed by
+`ping_connection`) probes idle connections without queueing behind a running
+statement.
 
 Backend details (Oracle): `oracledb` is Oracle's official **pure-Rust**
 driver — no Instant Client/OCI install, so the single-binary promise holds.

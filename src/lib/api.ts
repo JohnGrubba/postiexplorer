@@ -78,8 +78,20 @@ export async function disconnect(id?: string): Promise<void> {
     if (target === connectionId) connectionId = null;
     return;
   }
-  if (target) await invoke("disconnect", { connectionId: target });
-  if (target === connectionId) connectionId = null;
+  try {
+    if (target) await invoke("disconnect", { connectionId: target });
+  } finally {
+    // Always forget the local handle, even if the backend is unreachable —
+    // otherwise a failed disconnect leaves a stale id that makes the UI keep
+    // believing it is connected.
+    if (target === connectionId) connectionId = null;
+  }
+}
+
+/** Lightweight liveness probe; rejects when the session is gone. */
+export async function pingConnection(): Promise<void> {
+  if (!isTauri()) return;
+  return invoke("ping_connection", { connectionId });
 }
 
 export async function listDatabases(): Promise<DatabaseEntry[]> {

@@ -79,8 +79,13 @@ fn conn_string(p: &ConnectionProfile) -> String {
     } else {
         &p.database
     };
+    // TCP keepalives + `tcp_user_timeout` make the OS notice a silently dead
+    // peer (Wi-Fi off, VPN drop, cable pulled). Without them an in-flight query
+    // can hang forever because nothing ever times out at the socket level.
     format!(
-        "host={} port={} user={} password={} dbname={} connect_timeout=8",
+        "host={} port={} user={} password={} dbname={} connect_timeout=8 \
+         keepalives=1 keepalives_idle=30 keepalives_interval=10 keepalives_retries=3 \
+         tcp_user_timeout=20000",
         p.host,
         p.port,
         escape(&p.user),
@@ -349,6 +354,58 @@ fn conn_for(state: &DbState, connection_id: &str) -> Result<DbConnection, String
         .get(connection_id)
         .cloned()
         .ok_or_else(|| "not connected (stale connection id)".to_string())
+}
+
+/// How long a health check may take before the connection counts as dead.
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Liveness probe used by the frontend heartbeat (and by reconnect logic).
+///
+/// A session that is busy running a user query is treated as alive: the
+/// heartbeat must not queue behind a long query, and it must never mistake
+/// "another statement holds the connection" for "the database is gone".
+/// Only an idle connection that is closed, errors or cannot answer within
+/// `PING_TIMEOUT` is reported as lost.
+pub async fn op_ping(state: &DbState, connection_id: &str) -> Result<(), String> {
+    match conn_for(state, connection_id)? {
+        DbConnection::Postgres(handle) => {
+            let client = match handle.try_lock() {
+                Ok(client) => client,
+                Err(_) => return Ok(()),
+            };
+            if client.is_closed() {
+                return Err("connection closed by the server".to_string());
+            }
+            match tokio::time::timeout(PING_TIMEOUT, client.query_one("SELECT 1", &[])).await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(e)) => Err(pg_err(e)),
+                Err(_) => Err(format!(
+                    "no response from server within {}s",
+                    PING_TIMEOUT.as_secs()
+                )),
+            }
+        }
+        DbConnection::Oracle(conn) => {
+            // Oracle's driver is blocking. Ping on the blocking pool so a dead
+            // network cannot stall the async runtime; `try_lock` inside keeps
+            // an already-running statement from being counted as a failure.
+            let probe = tokio::task::spawn_blocking(move || {
+                let guard = match conn.try_lock() {
+                    Ok(guard) => guard,
+                    Err(_) => return Ok(()),
+                };
+                guard.ping().map_err(ora_err)
+            });
+            match tokio::time::timeout(PING_TIMEOUT, probe).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(e)) => Err(format!("Oracle ping worker failed: {e}")),
+                Err(_) => Err(format!(
+                    "no response from server within {}s",
+                    PING_TIMEOUT.as_secs()
+                )),
+            }
+        }
+    }
 }
 
 fn client_for(
@@ -4888,5 +4945,37 @@ mod oracle_tests {
         assert_eq!(ora_quote_ident("EMP").unwrap(), "\"EMP\"");
         assert!(ora_quote_ident("A\"B").is_err());
         assert!(ora_quote_ident("").is_err());
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    #[test]
+    fn connect_string_sets_keepalives_and_user_timeout() {
+        let profile = ConnectionProfile {
+            id: "t".into(),
+            name: "t".into(),
+            host: "localhost".into(),
+            port: 5432,
+            user: "postgres".into(),
+            password: "secret".into(),
+            database: "demo_db".into(),
+            sslmode: "prefer".into(),
+            engine: "postgres".into(),
+        };
+        let s = conn_string(&profile);
+        assert!(s.contains("connect_timeout=8"));
+        assert!(s.contains("keepalives=1"));
+        assert!(s.contains("keepalives_idle=30"));
+        assert!(s.contains("tcp_user_timeout=20000"));
+    }
+
+    #[tokio::test]
+    async fn ping_rejects_stale_connection_id() {
+        let state = DbState::default();
+        let err = op_ping(&state, "does-not-exist").await.unwrap_err();
+        assert!(err.contains("not connected"), "unexpected error: {err}");
     }
 }

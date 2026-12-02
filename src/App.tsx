@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Braces, Info, Network, Table2, Terminal, Users, X } from "lucide-react";
 import Header from "./components/Header";
 import Sidebar from "./components/Sidebar";
@@ -14,7 +14,17 @@ import ConnectionExportDialog from "./components/ConnectionExportDialog";
 import StatusBar from "./components/StatusBar";
 import ResizeHandle from "./components/ResizeHandle";
 import { useResizable } from "./lib/useResizable";
-import { connect, disconnect, getConnectionId, listDatabases, listSchemas, listTables, testConnection } from "./lib/api";
+import {
+  connect,
+  disconnect,
+  getConnectionId,
+  isTauri,
+  listDatabases,
+  listSchemas,
+  listTables,
+  pingConnection,
+  testConnection,
+} from "./lib/api";
 import { loadProfiles, saveProfiles, newProfile } from "./lib/profiles";
 import {
   loadWorkspace,
@@ -26,6 +36,9 @@ import {
   type WorkspaceTab,
 } from "./lib/workspace";
 import type { ConnectionProfile, DatabaseEntry, DbEngine, SchemaEntry, TableEntry } from "./types";
+
+/** How often the open session is health-checked while the app is idle. */
+const PING_INTERVAL_MS = 4000;
 
 const TOOL_TABS: { kind: ToolKind; label: string; icon: typeof Table2 }[] = [
   { kind: "query", label: "Query", icon: Terminal },
@@ -67,6 +80,26 @@ export default function App() {
     max: 520,
   });
 
+  // Tear the live session down in the UI immediately. Used by the Disconnect
+  // button and whenever a health check proves the connection is gone, so a
+  // dead server can never leave the app stuck in a "connected" state.
+  const endSession = useCallback((message?: string) => {
+    const id = getConnectionId();
+    setConnected(false);
+    setConnectedProfileId(null);
+    setConnectedEngine(null);
+    setDatabases([]);
+    setCurrentDb(null);
+    setSchemas([]);
+    setTablesBySchema({});
+    setTabs([]);
+    setActiveTabId(null);
+    setLastSelection(null);
+    if (message !== undefined) setError(message);
+    // Best effort: a dead backend must not block the UI from going offline.
+    if (id) void disconnect(id).catch(() => {});
+  }, []);
+
   const active = useMemo(() => profiles.find((p) => p.id === activeId) ?? null, [profiles, activeId]);
   const activeTab = useMemo(() => tabs.find((t) => t.id === activeTabId) ?? null, [tabs, activeTabId]);
   const activeTableTab = activeTab?.kind === "table" ? activeTab : null;
@@ -85,6 +118,45 @@ export default function App() {
     if (!connected || !connectedProfileId || !currentDb) return;
     saveWorkspace(workspaceKey(connectedProfileId, currentDb), tabs, activeTabId);
   }, [connected, connectedProfileId, currentDb, tabs, activeTabId]);
+
+  // Health check: an idle session whose server/network vanished (Wi-Fi off,
+  // VPN drop, server restart) must flip the UI to disconnected on its own.
+  // The backend treats a busy session as alive, so long queries are safe.
+  const pingInFlight = useRef(false);
+  useEffect(() => {
+    if (!connected || switchingDb || !isTauri()) return;
+    let stopped = false;
+    const check = async () => {
+      if (pingInFlight.current) return;
+      pingInFlight.current = true;
+      try {
+        await pingConnection();
+      } catch (e) {
+        if (!stopped) {
+          endSession(
+            `Connection lost — ${e instanceof Error ? e.message : String(e)}. Reconnect when the server is reachable.`,
+          );
+        }
+      } finally {
+        pingInFlight.current = false;
+      }
+    };
+    const timer = window.setInterval(() => void check(), PING_INTERVAL_MS);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [connected, switchingDb, endSession]);
+
+  // Browser/OS offline events are an immediate hint on top of the heartbeat.
+  useEffect(() => {
+    if (!connected || !isTauri()) return;
+    const handleOffline = () =>
+      endSession("Connection lost — this device is offline. Reconnect when the network is back.");
+    if (typeof navigator !== "undefined" && navigator.onLine === false) handleOffline();
+    window.addEventListener("offline", handleOffline);
+    return () => window.removeEventListener("offline", handleOffline);
+  }, [connected, endSession]);
 
   // seed a demo profile on first run so the UI is never empty
   useEffect(() => {
@@ -167,12 +239,6 @@ export default function App() {
     setTabs((prev) => prev.map((t) => (t.id === id && t.kind === "table" ? { ...t, view } : t)));
   }
 
-  function closeAllTabs() {
-    setTabs([]);
-    setActiveTabId(null);
-    setLastSelection(null);
-  }
-
   /** Replace the workspace with the tabs saved for this profile + database. */
   function restoreWorkspace(profileId: string, database: string | null, engine: DbEngine) {
     const stored = loadWorkspace(workspaceKey(profileId, database));
@@ -248,16 +314,10 @@ export default function App() {
     }
   }
 
-  async function handleDisconnect() {
-    await disconnect();
-    setConnected(false);
-    setConnectedProfileId(null);
-    setConnectedEngine(null);
-    setDatabases([]);
-    setCurrentDb(null);
-    setSchemas([]);
-    setTablesBySchema({});
-    closeAllTabs();
+  function handleDisconnect() {
+    // Update the UI first (and forget the local handle) so Disconnect always
+    // works, even when the backend/socket is already dead.
+    endSession();
   }
 
   // While connected, the UI must reflect the live connection's engine — not a

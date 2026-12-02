@@ -25,6 +25,14 @@ async fn disconnect(state: tauri::State<'_, DbState>, connection_id: String) -> 
 }
 
 #[tauri::command]
+async fn ping_connection(
+    state: tauri::State<'_, DbState>,
+    connection_id: String,
+) -> Result<(), String> {
+    db::op_ping(&state, &connection_id).await
+}
+
+#[tauri::command]
 async fn list_databases(
     state: tauri::State<'_, DbState>,
     connection_id: String,
@@ -388,6 +396,7 @@ fn main() {
             test_connection,
             connect,
             disconnect,
+            ping_connection,
             list_databases,
             list_schemas,
             list_tables,
