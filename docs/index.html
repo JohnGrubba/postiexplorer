@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PostiExplorer — Modern PostgreSQL &amp; Oracle Explorer</title>
-  <meta name="description" content="PostiExplorer is a fast, single-binary PostgreSQL and Oracle explorer. Browse schemas, edit rows, diagram your ER model and run SQL — on Windows, Linux and macOS. Free and open source (MIT)." />
+  <meta name="description" content="PostiExplorer is a fast, single-binary PostgreSQL and Oracle explorer. Browse schemas, edit rows, diagram your ER model and run SQL — on Windows, Linux and macOS. MIT-licensed source." />
   <meta property="og:title" content="PostiExplorer — Modern PostgreSQL &amp; Oracle Explorer" />
-  <meta property="og:description" content="Single-binary PostgreSQL & Oracle explorer for Windows, Linux & macOS. Browse, edit, diagram, query. No Oracle Instant Client required. MIT open source." />
+  <meta property="og:description" content="Single-binary PostgreSQL & Oracle explorer for Windows, Linux & macOS. Browse, edit, diagram, query. No Oracle Instant Client required. MIT-licensed source." />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="stylesheet" href="./styles.css" />
@@ -163,7 +163,7 @@ $ npm run tauri dev <span class="c"># desktop + live backend</span></code></pre>
     <section class="wrap section" id="downloads">
       <p class="kicker">Downloads</p>
       <h2>Get PostiExplorer <span class="grad">for your platform.</span></h2>
-      <p class="sub" id="dlMeta">Free · MIT licensed · links always point at the rolling <a href="https://github.com/JohnGrubba/postiexplorer/releases/latest" target="_blank" rel="noopener"><code>latest</code> release</a>, rebuilt by CI on every push to <code>main</code>.</p>
+      <p class="sub" id="dlMeta">Free · MIT-licensed source · links always point at the rolling <a href="https://github.com/JohnGrubba/postiexplorer/releases/latest" target="_blank" rel="noopener"><code>latest</code> release</a>, rebuilt by CI on every push to <code>main</code>.</p>
       <div class="os-tabs" role="tablist" aria-label="Operating system">
         <button class="os-tab" data-os="windows" role="tab">Windows</button>
         <button class="os-tab" data-os="linux" role="tab">Linux</button>
@@ -245,7 +245,7 @@ $ npm run tauri dev      # desktop window + live DB</code></pre>
       <div class="grid three">
         <article class="card"><div class="ic">🤝</div><h3>Contribute</h3><p>Bug reports and small, well-scoped PRs welcome. See the contributing guide and PR template.</p><a href="https://github.com/JohnGrubba/postiexplorer/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing →</a></article>
         <article class="card"><div class="ic">🔒</div><h3>Security</h3><p>Please report vulnerabilities privately — see the security policy for supported versions.</p><a href="https://github.com/JohnGrubba/postiexplorer/blob/main/SECURITY.md" target="_blank" rel="noopener">Security policy →</a></article>
-        <article class="card"><div class="ic">📜</div><h3>License</h3><p>MIT © 2026 Jonas Grubbauer. Use it, fork it, ship it — attribution appreciated.</p><a href="https://github.com/JohnGrubba/postiexplorer/blob/main/LICENSE" target="_blank" rel="noopener">MIT license →</a></article>
+        <article class="card"><div class="ic">📜</div><h3>License</h3><p>MIT-licensed source code © 2026 Jonas Grubbauer. Use it, fork it, ship it — keep the copyright and license notice. Bundled fonts are under the SIL OFL 1.1; full dependency attribution is in the third-party notices.</p><a href="https://github.com/JohnGrubba/postiexplorer/blob/main/LICENSE" target="_blank" rel="noopener">MIT license →</a> · <a href="https://github.com/JohnGrubba/postiexplorer/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener">Third-party notices →</a></article>
       </div>
     </section>
 
@@ -254,7 +254,7 @@ $ npm run tauri dev      # desktop window + live DB</code></pre>
       <p class="kicker">FAQ</p>
       <h2>Questions, <span class="grad">answered.</span></h2>
       <div class="faq" id="faqList">
-        <details open><summary>Is PostiExplorer really free?</summary><p>Yes — MIT licensed, no paywall, no account, no telemetry. Binaries are built in public by GitHub Actions on every push to <code>main</code>.</p></details>
+        <details open><summary>Is PostiExplorer really free?</summary><p>Yes — the source code is MIT licensed (bundled fonts are SIL OFL 1.1), with no paywall, no account, no telemetry. Binaries are built in public by GitHub Actions on every push to <code>main</code>.</p></details>
         <details><summary>Which platforms are supported?</summary><p>Windows x64 (+ ARM64 installer), Linux x64 (.deb recommended, AppImage portable) and macOS Apple Silicon (.dmg). The site auto-detects your OS and picks the right file — on Linux that's the smaller .deb.</p></details>
         <details><summary>Do I need to install PostgreSQL or Oracle client libraries first?</summary><p>No — but you need a server to connect to. For local dev, <code>docker compose up -d</code> starts a seeded postgres:16. Oracle works through the pure-Rust <code>oracledb</code> driver: no Instant Client or OCI install. You can also click around the browser preview with mock data first.</p></details>
         <details><summary>Can I edit tables without a primary key?</summary><p>Yes. Row edits are addressed by PostgreSQL's internal <code>ctid</code> or Oracle's <code>ROWID</code>, so insert / update / delete work even on PK-less tables. Views and matviews stay read-only.</p></details>
@@ -287,9 +287,11 @@ $ npm run tauri dev      # desktop window + live DB</code></pre>
         <a href="https://github.com/JohnGrubba/postiexplorer/issues" target="_blank" rel="noopener">Issues</a>
         <a href="https://github.com/JohnGrubba/postiexplorer/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a>
         <a href="https://github.com/JohnGrubba/postiexplorer/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
-        <a href="https://github.com/JohnGrubba/postiexplorer/blob/main/LICENSE" target="_blank" rel="noopener">MIT</a>
+        <a href="https://github.com/JohnGrubba/postiexplorer/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener">Notices</a>
+        <a href="https://github.com/JohnGrubba/postiexplorer/blob/main/LICENSE" target="_blank" rel="noopener">MIT (source)</a>
       </nav>
-      <p class="fine">MIT © 2026 Jonas Grubbauer · Built with Tauri, tokio-postgres, oracledb, React &amp; Tailwind</p>
+      <p class="fine">MIT-licensed source © 2026 Jonas Grubbauer · Bundled fonts under SIL OFL 1.1 · Built with Tauri, tokio-postgres, oracledb, React &amp; Tailwind</p>
+      <p class="fine">Oracle, Java, MySQL, and NetSuite are registered trademarks of Oracle and/or its affiliates. PostgreSQL and Postgres are registered trademarks of the PostgreSQL Community Association of Canada. PostiExplorer is an independent project, not affiliated with or endorsed by Oracle or the PostgreSQL project.</p>
     </div>
   </footer>
 

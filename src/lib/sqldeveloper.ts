@@ -10,6 +10,9 @@
  * (`<References><Reference><RefAddresses><StringRefAddr>…`).
  * Passwords are either absent, plain text (very old / hand-made files), or
  * encrypted with an export key.  See `sqlDevCrypto.ts` for the formats.
+ *
+ * Keep this format support clean-room: no decompiled or proprietary Oracle
+ * code (see CONTRIBUTING.md).
  */
 
 import type { ConnectionProfile } from "../types";

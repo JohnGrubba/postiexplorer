@@ -22,13 +22,21 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'self'"
     }
   },
   "bundle": {
     "active": true,
     "targets": "all",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
+    "licenseFile": "../LICENSE",
+    "resources": {
+      "../src/assets/fonts/Inter-OFL.txt": "licenses/Inter-OFL.txt",
+      "../src/assets/fonts/JetBrainsMono-OFL.txt": "licenses/JetBrainsMono-OFL.txt",
+      "../licenses/oracledb/LICENSE.txt": "licenses/oracledb/LICENSE.txt",
+      "../licenses/oracledb/NOTICE.txt": "licenses/oracledb/NOTICE.txt",
+      "../THIRD_PARTY_NOTICES.md": "licenses/THIRD_PARTY_NOTICES.md"
+    },
     "category": "DeveloperTool",
     "shortDescription": "Modern PostgreSQL & Oracle explorer",
     "longDescription": "Browse schemas, preview and edit table data, and run SQL against PostgreSQL or Oracle from a single-binary desktop app."

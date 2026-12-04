@@ -90,6 +90,22 @@ if (!process.env.SKIP_PORTABLE && existsSync(binSrc)) {
   mkdirSync(dest, { recursive: true });
   cpSync(binSrc, join(dest, binName));
   console.log(`  collected portable/${binName}`);
+  // The raw binary has no installer around it, so ship the license/notice
+  // files as sibling release assets too (project MIT, bundled fonts, Oracle
+  // driver). Keep the names flat so GitHub Release assets stay unique.
+  const notices = [
+    ["LICENSE", "LICENSE"],
+    [join("src", "assets", "fonts", "Inter-OFL.txt"), "Inter-OFL.txt"],
+    [join("src", "assets", "fonts", "JetBrainsMono-OFL.txt"), "JetBrainsMono-OFL.txt"],
+    [join("licenses", "oracledb", "LICENSE.txt"), "oracledb-LICENSE.txt"],
+    [join("licenses", "oracledb", "NOTICE.txt"), "oracledb-NOTICE.txt"],
+    ["THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"],
+  ];
+  for (const [src, name] of notices) {
+    const p = join(ROOT, src);
+    if (existsSync(p)) cpSync(p, join(dest, name));
+  }
+  console.log(`  collected portable/${binName} + license notices`);
   n++;
 }
 

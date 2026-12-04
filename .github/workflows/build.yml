@@ -121,6 +121,26 @@ jobs:
           PG_PASSWORD: postgres
           PG_DB: demo_db
 
+      # Fetch every target's sources (not just Linux) so the notices generator
+      # sees the same license files as a developer machine.
+      - name: Fetch all target dependencies
+        run: cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+
+      # Fails on GPL/AGPL/unknown licenses in Cargo.lock or production npm deps.
+      - name: License gate
+        run: npm run license:check
+
+      # Keep the attribution file and vendored license texts in sync with the
+      # dependency graph. Contributors commit the regenerated result.
+      - name: Third-party notices are up to date
+        run: |
+          npm run notices
+          if [ -n "$(git status --porcelain -- THIRD_PARTY_NOTICES.md licenses)" ]; then
+            git diff -- THIRD_PARTY_NOTICES.md licenses
+            echo "::error::Run 'npm run notices' and commit the result."
+            exit 1
+          fi
+
       # appimage + deb only: rpm bundling needs rpmbuild, absent on ubuntu runners.
       - run: npm run dist -- --bundles appimage deb
 

@@ -20,6 +20,10 @@
  * The `ExportKeyChecksum` property is simply the string `ValidKey`, encrypted
  * with the same key.  SQL Developer decrypts it and only accepts the key when
  * the plaintext is exactly `ValidKey`; otherwise passwords are dropped.
+ *
+ * Provenance: implement format details from observed exports and user-owned
+ * data only. Do not paste decompiled or otherwise proprietary Oracle code
+ * here — keep this file clean-room (see CONTRIBUTING.md).
  */
 
 const LEGACY_AES_SALT = new Uint8Array([6, 0xb6, 0x61, 0x23, 0x3d, 0x68, 0x32, 0xb8]);

@@ -62,6 +62,8 @@ releases/
   linux/*.deb  linux/*.rpm
   macos/*.dmg
   portable/postiexplorer(.exe)                 ← raw single-file binary
+  portable/LICENSE, THIRD_PARTY_NOTICES.md,
+           *-OFL.txt, oracledb-*               ← license notices for that binary
 ```
 
 Bundle file names are versionless on purpose (`build-release.mjs` strips
@@ -81,7 +83,21 @@ and `.../bundle/` — `releases/` is just the collected, shippable copy.
 - **macOS**: distribute the `.dmg`.
 
 Bundle metadata (name, identifier, icons, category) lives in
-`src-tauri/tauri.conf.json` + `src-tauri/icons/`.
+`src-tauri/tauri.conf.json` + `src-tauri/icons/`. The same config includes the
+project `LICENSE`, `THIRD_PARTY_NOTICES.md`, and the bundled font /
+Oracle-driver notices as bundle resources; `build-release.mjs` also copies them
+next to the raw portable binary.
+
+`THIRD_PARTY_NOTICES.md` is generated from `Cargo.lock` + the production npm
+tree:
+
+```bash
+cargo fetch --locked --manifest-path src-tauri/Cargo.toml  # all targets
+npm run notices        # regenerate after dependency changes
+npm run license:check  # CI gate: rejects GPL/AGPL/unknown licenses
+```
+
+Both are run in CI; commit the regenerated notices file with dependency changes.
 
 ## 5. CI (build all three OSes)
 

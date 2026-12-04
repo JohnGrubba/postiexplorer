@@ -36,6 +36,8 @@
     "predist": "node scripts/sync-version.mjs",
     "sync-version": "node scripts/sync-version.mjs",
     "version:check": "node scripts/sync-version.mjs --check",
+    "notices": "node scripts/generate-notices.mjs",
+    "license:check": "node scripts/check-licenses.mjs",
     "test:db": "docker compose up -d && npm run build && cargo test --test live_db --manifest-path src-tauri/Cargo.toml"
   },
   "dependencies": {

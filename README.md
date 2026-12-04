@@ -88,6 +88,7 @@ Or build locally — see [BUILD.md](BUILD.md).
 | **Server** | Version, database/service size, table count, connections (`n / max`), uptime cards; PostgreSQL uses `pg_*` functions; Oracle uses `PRODUCT_COMPONENT_VERSION`, `USER_SEGMENTS`, `USER_TABLES`, `V$SESSION`, `V$PARAMETER`, `V$INSTANCE` and degrades restricted values gracefully |
 | **Roles / users (PostgreSQL)** | Role manager in the **Roles** tab (PostgreSQL has no separate users — every login is a `LOGIN` role): searchable list with attribute badges (`SUPERUSER`, `LOGIN`/`NOLOGIN` group marker, `CREATEDB`, `CREATEROLE`, `REPLICATION`, `NOINHERIT`, connection limit, expiry, grant counts, `you` marker); create / edit (password with show toggle, all attributes, connection limit, `VALID UNTIL`, empty clears expiry via `infinity`) / drop with confirm (own-role guard, server dependency errors surfaced); membership editor (member-of list with revoke, make-member-of grant, members display); read-only with a pill for non-superusers, writes gated server-side; names quoted via `quote_ident`, passwords/expiry as quoted literals (any content except NUL); mock dataset for web preview. The Roles tab is hidden for Oracle connections |
 | **Web preview vs desktop** | `isTauri()` checks **both** `__TAURI__` and `__TAURI_INTERNALS__`; browser (`npm run dev`) uses `src/lib/mock.ts` demo dataset (PostgreSQL `demo_db` / `analytics` / `postgres`; Oracle-flavoured `SCOTT` / `HR` / `SYSTEM`, Oracle types and `Oracle Database 19c` banner when an Oracle profile is selected); header shows `web preview · mock data`; desktop (`npm run tauri dev`) calls the Rust backend, header shows `desktop · live backend` |
+| **Offline & privacy** | The UI makes **no external web requests**: Inter (variable 400–700) and JetBrains Mono (variable 400–500) are self-hosted from `src/assets/fonts/` with their full Google Fonts unicode ranges, so the old `fonts.googleapis.com` import is gone and the app renders identically without a network. No telemetry, analytics, crash reporting or auto-updater is included; the only traffic is the database you connect to (plus Tauri's local IPC). A strict CSP in `tauri.conf.json` (`default-src 'self'`, `script-src 'self'`, `connect-src 'self' ipc: http://ipc.localhost`, `object-src 'none'`) blocks any accidental remote asset |
 
 ### ❌ Not yet implemented (roadmap)
 
@@ -234,6 +235,8 @@ src/                  React frontend
   lib/workspace.ts    Per-profile+database workspace tabs persisted to
                       localStorage (`postiexplorer.workspaces.v1`)
   assets/logo.svg     App logo (header)
+  assets/fonts/       Self-hosted Inter + JetBrains Mono woff2 + OFL texts
+                      (offline; no Google Fonts request)
   components/         Header, Sidebar (+ engine-aware CreateTableDialog,
                       Dump/Restore button → DumpDialog, SQL Developer import/
                       export buttons), ResizeHandle,
@@ -277,16 +280,21 @@ src-tauri/
   src/db.rs           All PostgreSQL + Oracle SQL, DbConnection dispatch,
                       Oracle unit tests (splitter/connect string/size helper)
   src/models.rs       Serde structs (engine on ConnectionProfile)
-  tests/live_db.rs    Integration tests vs real PostgreSQL (13 tests)
-  tauri.conf.json     Window (1280×800, min 960×600) + bundle config
+  tests/live_db.rs    Integration tests vs real PostgreSQL (14 tests)
+  tauri.conf.json     Window (1280×800, min 960×600) + bundle config + strict CSP
   capabilities/default.json  Permissions
   icons/              App icons
 scripts/              sync-version.mjs (package.json → tauri.conf.json + Cargo.toml),
                       artifact-names.mjs (versionless bundle names),
-                      build-release.mjs (collects bundles into ./releases/)
+                      build-release.mjs (collects bundles into ./releases/),
+                      generate-notices.mjs (THIRD_PARTY_NOTICES.md),
+                      check-licenses.mjs (CI GPL/AGPL/unknown-license gate)
 screenshots/          21 verified UI states (app-01 … app-21, incl. Oracle,
                       SQL Developer import/export, selected-row SQL export and
                       staged duplicate rows)
+licenses/             Vendored third-party license/NOTICE texts (oracledb)
+THIRD_PARTY_NOTICES.md Generated attribution for all Rust + production npm
+                      dependencies (`npm run notices`); bundled with releases
 seed.sql              demo_db seed (users/orders/products, order_summary view,
                       auth.sessions, billing.invoices)
 docker-compose.yml    Local postgres:16 + seed mount
@@ -306,7 +314,11 @@ docker compose up -d     # postgres:16 on 5432, password `postgres`
 npm run test:db          # = build + cargo test --test live_db; needs the compose DB
 # Oracle splitter / connect-string / ROWID helper unit tests (no Oracle server needed):
 cargo test --lib --manifest-path src-tauri/Cargo.toml
+npm run license:check    # fails on GPL/AGPL/unknown Rust or production npm deps
 ```
+
+After dependency changes, run `npm run notices` and commit the regenerated
+`THIRD_PARTY_NOTICES.md`.
 
 Env overrides: `PG_HOST PG_PORT PG_USER PG_PASSWORD PG_DB` (defaults
 `localhost 5432 postgres postgres demo_db`).
@@ -346,8 +358,54 @@ a screenshot. By participating you agree to the
 See [SECURITY.md](SECURITY.md) for supported versions and how to report
 vulnerabilities privately.
 
-## License
+## License, trademarks and third-party notices
 
-[MIT](LICENSE) © 2026 Jonas Grubbauer. Built with
-[Tauri](https://tauri.app), [tokio-postgres](https://github.com/sfackler/rust-postgres),
+The **source code, documentation, and original assets** in this repository
+are released under the [MIT License](LICENSE) © 2026 Jonas Grubbauer, except
+for the bundled fonts described below.
+
+**Bundled fonts are not MIT-licensed.** Inter and JetBrains Mono are licensed
+under the SIL Open Font License 1.1 — see
+[`src/assets/fonts/Inter-OFL.txt`](src/assets/fonts/Inter-OFL.txt) and
+[`src/assets/fonts/JetBrainsMono-OFL.txt`](src/assets/fonts/JetBrainsMono-OFL.txt).
+They are subsetted builds downloaded from Google Fonts; `tauri.conf.json`
+ships both license texts as application resources.
+
+Third-party libraries keep their own licenses. No GPL/AGPL code is included:
+the dependency set is permissive or weak-copyleft (MPL-2.0), with the Oracle
+driver dual-licensed under UPL-1.0/Apache-2.0 (its verbatim license and NOTICE
+are vendored in [`licenses/oracledb/`](licenses/oracledb/)). See `Cargo.lock`,
+`package-lock.json`, and the packages' own license files for details. The MIT,
+BSD, ISC, Apache-2.0, UPL-1.0, MPL-2.0, and CDLA-Permissive-2.0 licenses require
+their copyright/license notices to accompany **binary distributions**. The
+complete attribution set is generated by `npm run notices` into
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), bundled into the installers
+via `tauri.conf.json`, and copied next to the portable binary by
+`scripts/build-release.mjs`. `npm run license:check` runs in CI and fails on
+GPL/AGPL/unknown licenses. On Linux the app uses the operating system's WebKitGTK (LGPL)
+dynamically; on Windows/macOS it uses the system WebView2/WKWebView. Those
+runtimes are not bundled or statically linked by this project.
+
+**Trademarks.** PostiExplorer is an independent project and is not affiliated
+with, endorsed by, or sponsored by Oracle Corporation, the PostgreSQL Community
+Association of Canada, or the PostgreSQL project.
+
+- Oracle, Java, MySQL, and NetSuite are registered trademarks of Oracle and/or
+  its affiliates. Oracle Database and Oracle SQL Developer are trademarks or
+  registered trademarks of Oracle and/or its affiliates. Other names may be
+  trademarks of their respective owners.
+- PostgreSQL and Postgres are registered trademarks of the PostgreSQL Community
+  Association of Canada. The Slonik logo is a trademark of the same association
+  and is not used by this project.
+
+The Oracle and PostgreSQL names are used only to describe compatibility.
+PostiExplorer is a client: it does not include, license, or replace Oracle
+Database or PostgreSQL, and you are responsible for having the right to connect
+to the databases you use. The PostiExplorer name and logo are original to this
+project; the MIT license grants copyright rights only and does not grant
+trademark rights or permission to imply endorsement of a fork or derivative.
+
+Built with [Tauri](https://tauri.app),
+[tokio-postgres](https://github.com/sfackler/rust-postgres), the
+Oracle-maintained [`oracledb`](https://crates.io/crates/oracledb) crate,
 React and Tailwind CSS.

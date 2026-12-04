@@ -27,9 +27,14 @@ npm run tauri dev      # desktop window with the real Rust backend
 ```bash
 npx tsc --noEmit
 npm run build
+npm run license:check
 cargo fmt --check --manifest-path src-tauri/Cargo.toml
 cargo test --test live_db --manifest-path src-tauri/Cargo.toml
 ```
+
+If you add or update a dependency, run
+`cargo fetch --locked --manifest-path src-tauri/Cargo.toml && npm run notices`
+and commit the regenerated `THIRD_PARTY_NOTICES.md` / `licenses/` texts.
 
 > Order matters: `cargo test`/`cargo check` compile the Tauri binary, which
 > embeds `../dist` at compile time (`generate_context!`). Always run
@@ -46,6 +51,14 @@ cargo test --test live_db --manifest-path src-tauri/Cargo.toml
   `src/lib/mock.ts`). Never break `npm run dev`.
 - Shared shapes: `src/types.ts` mirrors `src-tauri/src/models.rs`. Change both.
 
+## Licensing of contributions
+
+PostiExplorer is MIT-licensed. By opening a pull request you confirm that you
+wrote the contribution (or otherwise have the right to submit it) and agree to
+license it under the repository's [MIT License](LICENSE). Keep the SQL Developer
+format support clean-room: do not paste decompiled, leaked, or otherwise
+proprietary Oracle code into this project.
+
 ## Commit messages
 
 Short, imperative, scoped: `fix: show SQLSTATE in auth errors`,
@@ -56,4 +69,4 @@ Short, imperative, scoped: `fix: show SQLSTATE in auth errors`,
 Use the bug / feature templates. Include the header subtitle
 (`desktop · live backend` vs `web preview · mock data`), the exact error
 text, and your PostgreSQL version. For connection problems, also note whether
-your server requires SSL (v0.1 connects with `NoTls` — see `TLS TODO`).
+your server requires SSL (v1.0 connects with `NoTls` — see `TLS TODO`).
