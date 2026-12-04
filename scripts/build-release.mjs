@@ -4,7 +4,9 @@
  *   npm run dist                build for the current OS, collect bundles into ./releases/
  *   npm run dist -- --bundles nsis|appimage|dmg ...
  *   SKIP_PORTABLE=1 npm run dist   skip collecting the raw portable binary
- *                                 (CI: avoids asset-name collisions between arch jobs)
+ *                                 (CI: only Windows x64 publishes the raw exe;
+ *                                 Linux/macOS ship AppImage/dmg, avoiding flat
+ *                                 release-asset name collisions)
  *
  * Why not `./dist`? That folder is Vite's frontend output (and Tauri's
  * `frontendDist`). Overwriting it would break `tauri build`. All finished
@@ -23,7 +25,14 @@
  * Set KEEP_VERSIONED_NAMES=1 to keep Tauri's original file names.
  */
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { join } from "node:path";
 import { stableName } from "./artifact-names.mjs";
 
@@ -41,7 +50,7 @@ function run(cmd, args) {
   if (r.status !== 0) process.exit(r.status ?? 1);
 }
 
-function collect(dir, destSub) {
+function collect(dir, destSub, filter = () => true) {
   const src = join(BUNDLE, dir);
   if (!existsSync(src)) return 0;
   const dest = join(OUT, destSub);
@@ -50,7 +59,7 @@ function collect(dir, destSub) {
   let n = 0;
   for (const f of readdirSync(src)) {
     const p = join(src, f);
-    if (statSync(p).isFile()) {
+    if (statSync(p).isFile() && filter(f)) {
       const out = keepVersioned ? f : stableName(f);
       cpSync(p, join(dest, out));
       console.log(`  collected ${dir}/${out}${out !== f ? ` (renamed from ${f})` : ""}`);
@@ -69,20 +78,26 @@ run(process.execPath, [
   ...extraArgs,
 ]);
 
-// 2. Copy bundles to ./releases/.
+// 2. Copy bundles to ./releases/. Start clean so a previous run (for example
+// one that collected the portable binary) cannot leave stale release assets.
+rmSync(OUT, { recursive: true, force: true });
 mkdirSync(OUT, { recursive: true });
 let n = 0;
-n += collect("nsis", "windows");
-n += collect("msi", "windows");
-n += collect("appimage", "linux");
-n += collect("deb", "linux");
-n += collect("rpm", "linux");
-n += collect("dmg", "macos");
+// Only collect the actual installer files. Tauri may also copy bundle
+// resources (LICENSE, notices, icons) into these folders; uploading those as
+// separate assets would duplicate the notice files across platforms and make
+// the flat GitHub Release namespace collide.
+n += collect("nsis", "windows", (f) => f.endsWith(".exe"));
+n += collect("msi", "windows", (f) => f.endsWith(".msi"));
+n += collect("appimage", "linux", (f) => f.endsWith(".AppImage"));
+n += collect("deb", "linux", (f) => f.endsWith(".deb"));
+n += collect("rpm", "linux", (f) => f.endsWith(".rpm"));
+n += collect("dmg", "macos", (f) => f.endsWith(".dmg"));
 
 // Raw portable binary (single file, no installer).
-// Skipped with SKIP_PORTABLE=1 — used by CI jobs whose binary name would
-// collide with another job's asset in the flat GitHub Release namespace
-// (e.g. Windows ARM64 vs x64 `postiexplorer.exe`).
+// Skipped with SKIP_PORTABLE=1. CI sets it on Linux, macOS and Windows ARM64,
+// so only Windows x64 publishes `postiexplorer.exe` plus its notice files;
+// this avoids duplicate names in the flat GitHub Release namespace.
 const binName = process.platform === "win32" ? "postiexplorer.exe" : "postiexplorer";
 const binSrc = join(ROOT, "src-tauri", "target", "release", binName);
 if (!process.env.SKIP_PORTABLE && existsSync(binSrc)) {

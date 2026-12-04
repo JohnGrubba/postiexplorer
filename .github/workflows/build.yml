@@ -142,7 +142,12 @@ jobs:
           fi
 
       # appimage + deb only: rpm bundling needs rpmbuild, absent on ubuntu runners.
+      # Installer-only: the raw portable binary and its notices are collected
+      # from the Windows x64 job so the flat GitHub Release asset namespace
+      # never has two `postiexplorer` / LICENSE / notices files.
       - run: npm run dist -- --bundles appimage deb
+        env:
+          SKIP_PORTABLE: "1"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -176,9 +181,9 @@ jobs:
   # ── Windows ARM64 (Snapdragon / Surface Pro X and newer) ──
   # Runs natively on a windows-11-arm runner, so the Rust toolchain targets
   # aarch64-pc-windows-msvc by default — no extra target setup needed.
-  # Installer-only: the raw portable binary is skipped (SKIP_PORTABLE=1)
-  # because it would collide with the x64 `postiexplorer.exe` asset name
-  # in the flat GitHub Release namespace.
+  # Installer-only (SKIP_PORTABLE=1): only Windows x64 publishes the raw
+  # `postiexplorer.exe` + license notices, so the flat GitHub Release
+  # namespace has exactly one copy of each asset.
   build-windows-arm64:
     runs-on: windows-11-arm
     steps:
@@ -224,7 +229,11 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - run: npx tsc --noEmit
+      # Installer-only for the same reason as Linux: the .dmg is the macOS
+      # download; the raw `postiexplorer` binary would collide on the release.
       - run: npm run dist -- --bundles dmg
+        env:
+          SKIP_PORTABLE: "1"
       - uses: actions/upload-artifact@v4
         with:
           name: postiexplorer-macos

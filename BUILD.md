@@ -76,7 +76,10 @@ and `.../bundle/` — `releases/` is just the collected, shippable copy.
 
 - **Windows portable**: `target/release/postiexplorer.exe` runs as-is on
   Win10/11 (WebView2 runtime required — preinstalled on stock Windows).
-  Distribute the NSIS `-setup.exe` if you want an installer.
+  Distribute the NSIS `-setup.exe` if you want an installer. CI publishes the
+  raw portable exe (and its notice files) only from the Windows x64 job;
+  Linux/macOS use the AppImage/dmg so the flat GitHub Release asset namespace
+  never contains duplicate `postiexplorer` / license filenames.
 - **Linux**: prefer distributing the `.deb` — it is roughly ten times smaller
   than the AppImage (~7 MB vs ~80 MB). The `.AppImage` is the portable,
   no-install fallback — `chmod +x *.AppImage && ./PostiExplorer*.AppImage`.
