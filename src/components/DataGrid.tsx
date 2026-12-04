@@ -15,6 +15,10 @@ interface Props {
   selected?: Set<number>;
   onToggleRow?: (idx: number) => void;
   onToggleAll?: (selectAll: boolean) => void;
+  /** Restrict which rows can be selected (e.g. staged insert rows are not). */
+  rowSelectable?: (rowIndex: number) => boolean;
+  /** Extra classes for a row, e.g. the tint used by unsaved duplicate rows. */
+  rowClassName?: (rowIndex: number) => string;
   // Per-row action buttons (edit/delete) rendered in a trailing column
   actions?: (rowIndex: number) => ReactNode;
   // Shrink every column to its content width; the header name truncates.
@@ -69,6 +73,8 @@ export default function DataGrid({
   selected,
   onToggleRow,
   onToggleAll,
+  rowSelectable,
+  rowClassName,
   actions,
   compact,
   filterRow,
@@ -177,7 +183,8 @@ export default function DataGrid({
   }
 
   if (columns.length === 0) return <div className="p-6 text-center text-sm text-slate-500">{emptyHint ?? "No columns"}</div>;
-  const allSelected = selectable && rows.length > 0 && rows.every((_, i) => selected?.has(i));
+  const selectableIdxs = selectable ? rows.map((_, i) => i).filter((i) => rowSelectable?.(i) ?? true) : [];
+  const allSelected = selectableIdxs.length > 0 && selectableIdxs.every((i) => selected?.has(i));
   const selectWidth = selectable ? 36 : 0;
   const actionsWidth = actions ? 80 : 0;
   const totalWidth = widths ? widths.reduce((a, b) => a + b, 0) + selectWidth + actionsWidth : undefined;
@@ -204,6 +211,7 @@ export default function DataGrid({
                   type="checkbox"
                   checked={!!allSelected}
                   onChange={(e) => onToggleAll?.(e.target.checked)}
+                  disabled={selectableIdxs.length === 0}
                   className="h-3.5 w-3.5 cursor-pointer accent-cyan-400"
                   title={allSelected ? "Deselect all" : "Select all"}
                 />
@@ -283,20 +291,23 @@ export default function DataGrid({
         <tbody>
           {rows.map((r, ri) => {
             const isSel = selected?.has(ri) ?? false;
+            const canSelect = selectable && (rowSelectable?.(ri) ?? true);
             return (
               <tr
                 key={ri}
-                onClick={() => selectable && onToggleRow?.(ri)}
-                className={`cursor-default border-b border-white/[0.04] hover:bg-white/[0.03] ${isSel ? "bg-neon/[0.07] hover:bg-neon/[0.1]" : ""}`}
+                onClick={() => canSelect && onToggleRow?.(ri)}
+                className={`cursor-default border-b border-white/[0.04] hover:bg-white/[0.03] ${isSel ? "bg-neon/[0.07] hover:bg-neon/[0.1]" : ""} ${rowClassName?.(ri) ?? ""}`}
               >
                 {selectable && (
                   <td className="px-2 py-1.5 text-center" onClick={(e) => e.stopPropagation()}>
-                    <input
-                      type="checkbox"
-                      checked={isSel}
-                      onChange={() => onToggleRow?.(ri)}
-                      className="h-3.5 w-3.5 cursor-pointer accent-cyan-400"
-                    />
+                    {canSelect && (
+                      <input
+                        type="checkbox"
+                        checked={isSel}
+                        onChange={() => onToggleRow?.(ri)}
+                        className="h-3.5 w-3.5 cursor-pointer accent-cyan-400"
+                      />
+                    )}
                   </td>
                 )}
                 {r.map((v, ci) => {

@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, ClipboardCopy, Download, FileCode, Filter, FilterX, Pencil, Plus, RefreshCw, Save, Shrink, Tags, Trash2, Undo2, Upload } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, ClipboardCopy, CopyPlus, Download, FileCode, Filter, FilterX, Pencil, Plus, RefreshCw, Save, Shrink, Tags, Trash2, Undo2, Upload, X } from "lucide-react";
 import { deleteRows, getColumns, getTableData, insertRow, updateRow } from "../lib/api";
 import { buildCsv, downloadTextFile } from "../lib/download";
 import { exportTableSql } from "../lib/dump";
@@ -51,8 +51,29 @@ interface CellDraft {
   nullable: boolean;
 }
 
+/**
+ * A duplicated row that only exists in the grid until the top Save button
+ * inserts it. `original` keeps the duplicated values so Esc can revert a cell
+ * and only edited cells are highlighted.
+ */
+interface PendingRow {
+  id: string;
+  values: Record<string, string | null>;
+  original: Record<string, string | null>;
+}
+
+const PENDING_KEY_PREFIX = "\u0000new\u0000";
+
 function draftKey(ctid: string, column: string): string {
   return `${ctid}\u0000${column}`;
+}
+
+function pendingCellKey(rowId: string, column: string): string {
+  return `${PENDING_KEY_PREFIX}${rowId}\u0000${column}`;
+}
+
+function pendingRowKeyPrefix(rowId: string): string {
+  return `${PENDING_KEY_PREFIX}${rowId}\u0000`;
 }
 
 function draftDirty(draft: CellDraft): boolean {
@@ -101,6 +122,8 @@ export default function TableDataView({ schema, table, engine }: Props) {
   // Inline cell edits stay outstanding until the top Save button applies them.
   const [drafts, setDrafts] = useState<Record<string, CellDraft>>({});
   const [editing, setEditing] = useState<Set<string>>(() => new Set());
+  const [pendingRows, setPendingRows] = useState<PendingRow[]>([]);
+  const pendingSeq = useRef(0);
 
   const [filters, setFilters] = useState<Record<string, string>>({});
   const [showFilters, setShowFilters] = useState(() => localStorage.getItem(FILTER_ROW_KEY) !== "0");
@@ -170,10 +193,20 @@ export default function TableDataView({ schema, table, engine }: Props) {
     setMutError(null);
     setDrafts({});
     setEditing(new Set());
+    setPendingRows([]);
+    pendingSeq.current = 0;
     setFilters({});
     if (schema && table) load(0, pageSize, null, null, {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [schema, table]);
+
+  const dataRowCount = data?.rows.length ?? 0;
+  // Existing rows stay addressable by index; staged duplicates are appended.
+  const displayRows = useMemo(() => {
+    if (!data) return [];
+    if (pendingRows.length === 0) return data.rows;
+    return [...data.rows, ...pendingRows.map((row) => data.columns.map((column) => row.values[column] ?? null))];
+  }, [data, pendingRows]);
 
   if (!schema || !table) {
     return (
@@ -194,6 +227,14 @@ export default function TableDataView({ schema, table, engine }: Props) {
   const canEditRows = editable && (canUpdate || canDelete);
   const activeFilters = toFilterList(filters);
   const dirtyDraftCount = Object.values(drafts).filter(draftDirty).length;
+  const pendingCount = pendingRows.length;
+  const unsavedCount = pendingCount + dirtyDraftCount;
+  const unsavedSummary = [
+    pendingCount > 0 ? `${pendingCount} new row${pendingCount === 1 ? "" : "s"}` : "",
+    dirtyDraftCount > 0 ? `${dirtyDraftCount} cell edit${dirtyDraftCount === 1 ? "" : "s"}` : "",
+  ]
+    .filter(Boolean)
+    .join(" + ");
   const addTitle = !data
     ? "Loading…"
     : !editable
@@ -209,6 +250,14 @@ export default function TableDataView({ schema, table, engine }: Props) {
         : !canUpdate
           ? "Missing UPDATE privilege on this table"
           : "Edit selected row";
+  const duplicateTitle =
+    selected.size !== 1
+      ? "Select exactly one row to duplicate"
+      : !editable
+        ? "This relation is read-only"
+        : !canInsert
+          ? "Missing INSERT privilege on this table"
+          : "Duplicate the selected row as an unsaved draft";
   const sqlExport = showSqlExport ? selectedRowsForExport() : null;
 
   async function ensureColumns(): Promise<ColumnEntry[]> {
@@ -262,6 +311,70 @@ export default function TableDataView({ schema, table, engine }: Props) {
         });
       });
     return { rows, dirty };
+  }
+
+  /** Stage a copy of the selected row as an unsaved insert, focused on its PK. */
+  async function duplicateSelectedRow() {
+    if (saving || !data || !schema || !table || !editable || !canInsert || selected.size !== 1) return;
+    const [rowIndex] = [...selected];
+    const source = rowIndex !== undefined ? data.rows[rowIndex] : undefined;
+    if (!source) return;
+    setMutError(null);
+    try {
+      await ensureColumns();
+    } catch (e) {
+      setMutError(e instanceof Error ? e.message : String(e));
+      return;
+    }
+    const values: Record<string, string | null> = {};
+    const sourceCtid = data.ctids[rowIndex];
+    data.columns.forEach((column, ci) => {
+      // Duplicate what the grid shows, including outstanding inline edits.
+      const draft = sourceCtid ? drafts[draftKey(sourceCtid, column)] : undefined;
+      if (draft && draftDirty(draft)) {
+        values[column] = draft.isNull ? null : draft.text;
+        return;
+      }
+      const value = source[ci];
+      values[column] = value === null || value === undefined ? null : cellText(value);
+    });
+    const id = `dup-${++pendingSeq.current}`;
+    setPendingRows((prev) => [...prev, { id, values, original: { ...values } }]);
+    // Duplicates normally need a new key first, so open that cell right away.
+    const pk = data.primary_keys.find((column) => data.columns.includes(column));
+    const focusColumn = pk ?? data.columns[0];
+    if (focusColumn) setEditing((prev) => new Set(prev).add(pendingCellKey(id, focusColumn)));
+  }
+
+  function setPendingValue(rowId: string, column: string, value: string | null) {
+    setPendingRows((prev) => prev.map((row) => (row.id === rowId ? { ...row, values: { ...row.values, [column]: value } } : row)));
+  }
+
+  function closePendingEditor(rowId: string, column: string) {
+    setEditing((prev) => {
+      const next = new Set(prev);
+      next.delete(pendingCellKey(rowId, column));
+      return next;
+    });
+  }
+
+  function cancelPendingCell(rowId: string, column: string) {
+    setPendingRows((prev) => prev.map((row) => (row.id === rowId ? { ...row, values: { ...row.values, [column]: row.original[column] } } : row)));
+    closePendingEditor(rowId, column);
+  }
+
+  function discardPendingRow(rowId: string) {
+    if (saving) return;
+    setPendingRows((prev) => prev.filter((row) => row.id !== rowId));
+    setEditing((prev) => {
+      const next = new Set(prev);
+      const prefix = pendingRowKeyPrefix(rowId);
+      for (const key of next) {
+        if (key.startsWith(prefix)) next.delete(key);
+      }
+      return next;
+    });
+    setMutError(null);
   }
 
   async function openEdit(idx: number) {
@@ -353,6 +466,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
   function discardEdits() {
     setDrafts({});
     setEditing(new Set());
+    setPendingRows([]);
     setMutError(null);
   }
 
@@ -376,11 +490,23 @@ export default function TableDataView({ schema, table, engine }: Props) {
   }
 
   async function handleSaveEdits() {
-    if (!schema || !table) return;
+    if (!schema || !table || !data) return;
     const entries = Object.entries(drafts).filter(([, draft]) => draftDirty(draft));
-    if (entries.length === 0) {
+    const inserts = pendingRows;
+    if (entries.length === 0 && inserts.length === 0) {
       setEditing(new Set());
       return;
+    }
+    // Catch NULLs on required columns before any write starts.
+    for (const row of inserts) {
+      for (const column of data.columns) {
+        if (row.values[column] !== null) continue;
+        const meta = cols.find((c) => c.name === column);
+        if (meta && !meta.is_nullable) {
+          setMutError(`"${column}" is NOT NULL — provide a value.`);
+          return;
+        }
+      }
     }
     const groups = new Map<string, { patch: Record<string, unknown>; keys: string[] }>();
     for (const [key, draft] of entries) {
@@ -399,7 +525,13 @@ export default function TableDataView({ schema, table, engine }: Props) {
     setSaving(true);
     setMutError(null);
     const savedKeys: string[] = [];
+    const insertedIds: string[] = [];
     try {
+      // Staged duplicates are inserted first, then existing rows are updated.
+      for (const row of inserts) {
+        await insertRow(schema, table, { ...row.values });
+        insertedIds.push(row.id);
+      }
       // One UPDATE per row, with all edited columns of that row in a single patch.
       for (const [ctid, group] of groups) {
         await updateRow(schema, table, ctid, group.patch);
@@ -407,9 +539,19 @@ export default function TableDataView({ schema, table, engine }: Props) {
       }
       setDrafts({});
       setEditing(new Set());
-      await load();
+      setPendingRows([]);
+      if (insertedIds.length > 0) {
+        // Match Add: jump to the last page so inserted rows are visible.
+        const newTotal = (data.total ?? 0) + insertedIds.length;
+        const last = Math.max(0, Math.ceil(newTotal / pageSize) - 1);
+        setPage(last);
+        await load(last, pageSize);
+      } else {
+        await load();
+      }
     } catch (e) {
       // Rows saved before the failure are gone; keep the rest editable.
+      setPendingRows((prev) => prev.filter((row) => !insertedIds.includes(row.id)));
       setDrafts((prev) => {
         const next = { ...prev };
         for (const key of savedKeys) delete next[key];
@@ -418,6 +560,12 @@ export default function TableDataView({ schema, table, engine }: Props) {
       setEditing((prev) => {
         const next = new Set(prev);
         for (const key of savedKeys) next.delete(key);
+        for (const rowId of insertedIds) {
+          const prefix = pendingRowKeyPrefix(rowId);
+          for (const key of next) {
+            if (key.startsWith(prefix)) next.delete(key);
+          }
+        }
         return next;
       });
       setMutError(e instanceof Error ? e.message : String(e));
@@ -576,6 +724,61 @@ export default function TableDataView({ schema, table, engine }: Props) {
   const iconBtn =
     "grid h-6 w-6 place-items-center rounded-md text-slate-500 hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-30";
 
+  /** Shared inline cell editor for stored rows and staged duplicates. */
+  function inlineEditor(opts: {
+    text: string;
+    isNull: boolean;
+    nullable: boolean;
+    onChange: (value: string | null) => void;
+    onCommit: () => void;
+    onCancel: () => void;
+    /** Select the existing value so typing replaces a duplicated key. */
+    selectOnFocus?: boolean;
+  }) {
+    return (
+      <span
+        className="flex min-w-0 items-center gap-1"
+        onClick={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => e.stopPropagation()}
+      >
+        <input
+          autoFocus
+          disabled={saving}
+          value={opts.isNull ? "" : opts.text}
+          placeholder={opts.isNull ? "NULL" : undefined}
+          onChange={(e) => opts.onChange(e.target.value)}
+          onFocus={opts.selectOnFocus ? (e) => e.currentTarget.select() : undefined}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              opts.onCommit();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              opts.onCancel();
+            }
+          }}
+          spellCheck={false}
+          title="Enter closes this editor · Esc reverts it · Save applies every outstanding edit"
+          className="h-6 w-full min-w-[60px] rounded border border-neon/60 bg-void px-1 font-mono text-[12px] text-slate-100 outline-none"
+        />
+        {opts.nullable && (
+          <button
+            type="button"
+            disabled={saving}
+            title="Store SQL NULL"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => opts.onChange(null)}
+            className={`rounded px-1 py-0.5 text-[10px] font-semibold ${
+              opts.isNull ? "bg-amber-400/20 text-amber-200" : "bg-white/5 text-slate-500 hover:text-slate-300"
+            }`}
+          >
+            NULL
+          </button>
+        )}
+      </span>
+    );
+  }
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-edge px-3 py-2">
@@ -597,23 +800,28 @@ export default function TableDataView({ schema, table, engine }: Props) {
             </span>
           )}
           {selected.size > 0 && <span className="ml-2 rounded-full bg-neon/15 px-2 py-0.5 text-[10px] font-semibold text-neon">{selected.size} selected</span>}
+          {pendingCount > 0 && (
+            <span className="ml-2 rounded-full bg-emerald-400/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300" title="Duplicated rows stay editable until the top Save button inserts them">
+              {pendingCount} new
+            </span>
+          )}
           {activeFilters.length > 0 && (
             <span className="ml-2 rounded-full bg-violet2/15 px-2 py-0.5 text-[10px] font-semibold text-violet-300" title={activeFilters.map((f) => `${f.column}: ${f.value}`).join("\n")}>
               {activeFilters.length} filter{activeFilters.length === 1 ? "" : "s"}
             </span>
           )}
         </div>
-        {dirtyDraftCount > 0 && (
+        {unsavedCount > 0 && (
           <>
             <button
               onClick={() => void handleSaveEdits()}
               disabled={saving}
-              title={`Apply ${dirtyDraftCount} outstanding cell edit${dirtyDraftCount === 1 ? "" : "s"}`}
+              title="Insert staged rows and apply outstanding cell edits"
               className="flex h-8 items-center gap-1.5 rounded-lg bg-gradient-to-r from-neon to-violet2 px-2.5 text-xs font-semibold text-void shadow-glow transition disabled:opacity-50"
             >
-              <Save size={13} /> {saving ? "Saving…" : `Save ${dirtyDraftCount} change${dirtyDraftCount === 1 ? "" : "s"}`}
+              <Save size={13} /> {saving ? "Saving…" : `Save ${unsavedSummary}`}
             </button>
-            <button onClick={discardEdits} disabled={saving} title="Discard all unsaved cell edits" className={btn}>
+            <button onClick={discardEdits} disabled={saving} title="Discard all unsaved cell edits and duplicated rows" className={btn}>
               <Undo2 size={13} /> Discard
             </button>
           </>
@@ -631,6 +839,14 @@ export default function TableDataView({ schema, table, engine }: Props) {
           className={btn}
         >
           <Pencil size={13} /> Edit
+        </button>
+        <button
+          onClick={() => void duplicateSelectedRow()}
+          disabled={!editable || !canInsert || selected.size !== 1 || saving}
+          title={duplicateTitle}
+          className={btn}
+        >
+          <CopyPlus size={13} /> Duplicate
         </button>
         <button
           onClick={() => {
@@ -765,7 +981,7 @@ export default function TableDataView({ schema, table, engine }: Props) {
       <DataGrid
         columns={data?.columns ?? []}
         columnTypes={showTypes ? data?.column_types : undefined}
-        rows={data?.rows ?? []}
+        rows={displayRows}
         orderBy={orderBy}
         orderDir={orderDir}
         onSort={toggleSort}
@@ -788,90 +1004,116 @@ export default function TableDataView({ schema, table, engine }: Props) {
         selected={selected}
         onToggleRow={toggleRow}
         onToggleAll={toggleAll}
+        rowSelectable={(ri) => ri < dataRowCount}
+        rowClassName={(ri) => (ri >= dataRowCount ? "bg-emerald-400/[0.04]" : "")}
         cellDisplay={(ri, ci) => {
-          const ctid = data?.ctids[ri];
           const column = data?.columns[ci];
-          if (!ctid || !column) return undefined;
+          if (!data || !column) return undefined;
+          if (ri >= dataRowCount) {
+            const pending = pendingRows[ri - dataRowCount];
+            if (!pending) return undefined;
+            const value = pending.values[column] ?? null;
+            return {
+              text: value === null ? "NULL" : value,
+              isNull: value === null,
+              dirty: pending.values[column] !== pending.original[column],
+            };
+          }
+          const ctid = data.ctids[ri];
+          if (!ctid) return undefined;
           const draft = drafts[draftKey(ctid, column)];
           if (!draft || !draftDirty(draft)) return undefined;
           return { text: draft.isNull ? "NULL" : draft.text, isNull: draft.isNull, dirty: true };
         }}
         cellEditor={(ri, ci) => {
-          const ctid = data?.ctids[ri];
           const column = data?.columns[ci];
-          if (!ctid || !column) return undefined;
+          if (!data || !column) return undefined;
+          if (ri >= dataRowCount) {
+            const pending = pendingRows[ri - dataRowCount];
+            if (!pending) return undefined;
+            const key = pendingCellKey(pending.id, column);
+            if (!editing.has(key)) return undefined;
+            const value = pending.values[column] ?? null;
+            const meta = cols.find((c) => c.name === column);
+            return inlineEditor({
+              text: value ?? "",
+              isNull: value === null,
+              nullable: meta?.is_nullable ?? true,
+              onChange: (next) => setPendingValue(pending.id, column, next),
+              onCommit: () => closePendingEditor(pending.id, column),
+              onCancel: () => cancelPendingCell(pending.id, column),
+              selectOnFocus: true,
+            });
+          }
+          const ctid = data.ctids[ri];
+          if (!ctid) return undefined;
           const key = draftKey(ctid, column);
           const draft = drafts[key];
           if (!draft || !editing.has(key)) return undefined;
-          return (
-            <span
-              className="flex min-w-0 items-center gap-1"
-              onClick={(e) => e.stopPropagation()}
-              onDoubleClick={(e) => e.stopPropagation()}
-            >
-              <input
-                autoFocus
-                disabled={saving}
-                value={draft.isNull ? "" : draft.text}
-                placeholder={draft.isNull ? "NULL" : undefined}
-                onChange={(e) => patchDraft(key, { text: e.target.value, isNull: false })}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    commitCell(key);
-                  } else if (e.key === "Escape") {
-                    e.preventDefault();
-                    cancelCell(key);
-                  }
-                }}
-                spellCheck={false}
-                title="Enter closes this editor · Esc reverts it · Save applies every outstanding edit"
-                className="h-6 w-full min-w-[60px] rounded border border-neon/60 bg-void px-1 font-mono text-[12px] text-slate-100 outline-none"
-              />
-              {draft.nullable && (
-                <button
-                  type="button"
-                  disabled={saving}
-                  title="Store SQL NULL"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => patchDraft(key, { isNull: true })}
-                  className={`rounded px-1 py-0.5 text-[10px] font-semibold ${
-                    draft.isNull ? "bg-amber-400/20 text-amber-200" : "bg-white/5 text-slate-500 hover:text-slate-300"
-                  }`}
-                >
-                  NULL
-                </button>
-              )}
-            </span>
-          );
+          return inlineEditor({
+            text: draft.text,
+            isNull: draft.isNull,
+            nullable: draft.nullable,
+            onChange: (next) => patchDraft(key, next === null ? { isNull: true } : { text: next, isNull: false }),
+            onCommit: () => commitCell(key),
+            onCancel: () => cancelCell(key),
+          });
         }}
-        onCellDoubleClick={editable && canUpdate ? (ri, ci) => void startCellEdit(ri, ci) : undefined}
+        onCellDoubleClick={
+          editable && (canUpdate || pendingCount > 0)
+            ? (ri, ci) => {
+                const column = data?.columns[ci];
+                if (!data || !column) return;
+                if (ri >= dataRowCount) {
+                  const pending = pendingRows[ri - dataRowCount];
+                  if (pending) setEditing((prev) => new Set(prev).add(pendingCellKey(pending.id, column)));
+                  return;
+                }
+                if (canUpdate) void startCellEdit(ri, ci);
+              }
+            : undefined
+        }
         actions={
-          canEditRows
-            ? (ri) => (
-                <span className="inline-flex gap-0.5">
-                  <button
-                    onClick={() => void openEdit(ri)}
-                    title={canUpdate ? "Edit row" : "Missing UPDATE privilege"}
-                    disabled={!canUpdate}
-                    className={iconBtn}
-                  >
-                    <Pencil size={13} />
-                  </button>
-                  <button
-                    onClick={() => {
-                      setSelected(new Set([ri]));
-                      setMutError(null);
-                      setShowDelete(true);
-                    }}
-                    title={canDelete ? "Delete row" : "Missing DELETE privilege"}
-                    disabled={!canDelete}
-                    className={iconBtn}
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                </span>
-              )
+          canEditRows || pendingCount > 0
+            ? (ri) => {
+                if (ri >= dataRowCount) {
+                  const pending = pendingRows[ri - dataRowCount];
+                  if (!pending) return null;
+                  return (
+                    <span className="inline-flex items-center gap-1">
+                      <span className="rounded bg-emerald-400/15 px-1 text-[9px] font-semibold uppercase tracking-wide text-emerald-300">new</span>
+                      <button onClick={() => discardPendingRow(pending.id)} disabled={saving} title="Discard this unsaved row" className={iconBtn}>
+                        <X size={13} />
+                      </button>
+                    </span>
+                  );
+                }
+                if (!canEditRows) return null;
+                return (
+                  <span className="inline-flex gap-0.5">
+                    <button
+                      onClick={() => void openEdit(ri)}
+                      title={canUpdate ? "Edit row" : "Missing UPDATE privilege"}
+                      disabled={!canUpdate}
+                      className={iconBtn}
+                    >
+                      <Pencil size={13} />
+                    </button>
+                    <button
+                      onClick={() => {
+                        setSelected(new Set([ri]));
+                        setMutError(null);
+                        setShowDelete(true);
+                      }}
+                      title={canDelete ? "Delete row" : "Missing DELETE privilege"}
+                      disabled={!canDelete}
+                      className={iconBtn}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </span>
+                );
+              }
             : undefined
         }
       />
